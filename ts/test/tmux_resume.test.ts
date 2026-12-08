@@ -27,7 +27,7 @@ function scratch(name: string) {
       CFIND_CODEX_BIN: process.env.CFIND_CODEX_BIN,
       CFIND_TMUX_BIN: process.env.CFIND_TMUX_BIN,
     };
-  writeFileSync(join(dir, "tmux"), `#!/bin/sh\nexec tmux -L ${socket} "$@"\n`, {
+  writeFileSync(join(dir, "tmux"), `#!/bin/sh\nexec tmux -L ${socket} -f /dev/null "$@"\n`, {
     mode: 0o700,
   });
   for (const tool of ["claude", "codex"])

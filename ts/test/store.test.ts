@@ -241,8 +241,8 @@ test("local search debug reports counts without query, path, or content", async 
     const search = new Search(query);
     await search.wait();
     assert.equal(search.sessions.length, 1);
-    assert.match(output, /local scan completed: 1 candidates, 1 matched/);
-    assert.match(output, /search started: 1 local results, 0 remote hosts/);
+    assert.match(output, /local search returned 1 results/);
+    assert.match(output, /search started: scope all, 0 remote hosts/);
     assert.match(output, /remote searches completed: 0 succeeded, 0 failed/);
     for (const sensitive of [query, root, "aws ec2 describe-volumes", "fix the EBS scan"]) {
       assert.ok(!output.includes(sensitive), `debug output leaked ${sensitive}`);
@@ -322,10 +322,12 @@ test("source modules do not fall back to the repository agent asset", () => {
 });
 
 test("machine rows show counts and unavailable states", () => {
+  assert.deepEqual(machineRow("mini", { claude: 2, codex: 3, agy: 4 }, "ready in 0.2s"),
+    ["mini", "2", "3", "4", "9", "never", "ready in 0.2s"]);
   assert.deepEqual(machineRow("mini", { claude: 2, codex: 3 }, "ready in 0.2s"),
-    ["mini", "2", "3", "5", "never", "ready in 0.2s"]);
+    ["mini", "2", "3", "0", "5", "never", "ready in 0.2s"]);
   assert.deepEqual(machineRow("box", null, "unreachable"),
-    ["box", "-", "-", "-", "-", "unreachable"]);
+    ["box", "-", "-", "-", "-", "-", "unreachable"]);
 });
 
 test("search returns local rows before an unreachable host resolves", async () => {

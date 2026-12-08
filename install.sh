@@ -27,8 +27,9 @@ else
   git clone "$REPO" "$APP"
 fi
 
-# 2. Build the latest (tsc + copy store.py into dist/).
-( cd "$APP/ts" && npm install && npm run build )
+# 2. Build the latest (tsc + copy store.py into dist/). npm ci installs the exact
+#    versions in package-lock.json.
+( cd "$APP/ts" && npm ci && npm run build )
 
 # 3. Symlink both command names onto PATH. Absolute target so it survives cwd.
 mkdir -p "$BIN"

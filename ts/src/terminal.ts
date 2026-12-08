@@ -16,14 +16,16 @@ export function machineRow(
 ): string[] {
   name = sanitizeTerminalText(name);
   status = sanitizeTerminalText(status);
-  if (!tally) return [name, "-", "-", "-", "-", status];
+  if (!tally) return [name, "-", "-", "-", "-", "-", status];
   const claude = tally["claude"] ?? 0;
   const codex = tally["codex"] ?? 0;
+  const agy = tally["agy"] ?? 0;
   return [
     name,
     String(claude),
     String(codex),
-    String(claude + codex),
+    String(agy),
+    String(claude + codex + agy),
     relativeTime(tally["last"]),
     status,
   ];

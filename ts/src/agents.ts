@@ -13,13 +13,15 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { homedir, tmpdir } from "node:os";
 import { monitorDir, type Profile } from "./monitor.ts";
-import { claudeCommands, codexCommands } from "./commands.ts";
+import { claudeCommands, codexCommands, type SlashCommand } from "./commands.ts";
 import { CodexRPC } from "./codex.ts";
 import { formFields, formContent } from "./elicitation.ts";
-import { uploadPath, uploadType } from "./uploads.ts";
+import { MAX_UPLOAD, saveUpload, uploadPath, uploadType } from "./uploads.ts";
 import { startInTmux } from "./live.ts";
+import { AcpClient, agyBin, authRequired, blockText, planText } from "./acp.ts";
 import { askCommand, askReply, clip as clipAsk, titleCommand } from "./asks.ts";
 import { recordSignal } from "./collector.ts";
+import { messageLinks, type PathLink } from "./paths.ts";
 
 export interface Message {
   id: string;
@@ -31,6 +33,8 @@ export interface Message {
   images?: string[];
   /** The agent's `cfind ask` question, shown in full in place of the command. */
   question?: boolean;
+  /** File paths in the text that open the file. */
+  links?: PathLink[];
 }
 export interface QueueItem {
   text: string;
@@ -70,6 +74,12 @@ export interface Agent {
   pending?: { id: any; method: string; params: any };
   /** The turn ended and the agent waits for the user's answer to this. */
   ask?: string;
+  /** cfind stopped its idle Claude process; the next message starts it again. */
+  asleep?: boolean;
+  /** Antigravity: the session mode (default, accept-edits, auto, plan). */
+  mode?: string;
+  /** Antigravity: tokens in the context window, from its usage updates. */
+  usage?: { used: number; size: number };
 }
 export function newAgent(profile: string, cwd: string, title: string): Agent {
   return {
@@ -107,6 +117,19 @@ function toolBin(name: string) {
   ];
   return dirs.map((d) => join(d, name)).find((p) => existsSync(p)) ?? name;
 }
+/** Set by agy for the chat that runs a command. The token is never read here, only removed. */
+const AGY_ENV = ["ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN"];
+/** What a chat started in a tmux window must not inherit from the tmux server. */
+const AGY_CHAT_ENV = [
+  "CLAUDECODE",
+  "CLAUDE_CODE_ENTRYPOINT",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_CONFIG_DIR",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CODEX_THREAD_ID",
+  ...AGY_ENV,
+];
 const SHELL_MS = 2 * 60 * 1000,
   SHELL_OUTPUT = 30000;
 /** Codex keeps the approval policy on the thread; "untrusted" asks before commands. */
@@ -168,12 +191,31 @@ function setAsk(a: Agent) {
   if (ask) a.ask = ask;
   else delete a.ask;
 }
-function toolOutput(a: Agent, id: string, output: string, error = false) {
+function toolOutput(a: Agent, id: string, output: string, error = false, content?: unknown) {
   const m = a.messages.find((m) => m.id === id);
   if (m?.tool) {
     m.tool.output = clip(output);
     m.tool.error = error || undefined;
+    m.images ??= resultImages(content);
   }
+}
+/** Images in a tool result (Claude image blocks, MCP image items), saved as
+ *  uploads so the chat keeps ids, not the image data. */
+function resultImages(content: unknown) {
+  if (!Array.isArray(content)) return undefined;
+  const ids: string[] = [];
+  for (const b of content) {
+    const data = b?.type === "image" && (b.source?.type === "base64" ? b.source.data : b.data);
+    if (typeof data !== "string" || data.length > MAX_UPLOAD * 1.4) continue;
+    try {
+      const id = saveUpload(Buffer.from(data, "base64"), "agent");
+      if (id) ids.push(id);
+    } catch {
+      break;
+    }
+    if (ids.length >= 4) break;
+  }
+  return ids.length ? ids : undefined;
 }
 const toolSummary = (input: any) =>
   [
@@ -260,8 +302,13 @@ export function applyCodexEvent(a: Agent, method: string, p: any) {
           a,
           i.id,
           i.error?.message ??
-            JSON.stringify(i.result?.content ?? i.result ?? ""),
+            JSON.stringify(
+              Array.isArray(i.result?.content)
+                ? i.result.content.filter((c: any) => c?.type !== "image")
+                : (i.result?.content ?? i.result ?? ""),
+            ),
           !!i.error,
+          i.result?.content,
         );
     }
     if (i?.type === "collabAgentToolCall")
@@ -353,8 +400,9 @@ export function applyClaudeEvent(a: Agent, p: any) {
           c.tool_use_id,
           typeof c.content === "string"
             ? c.content
-            : (c.content ?? []).map((b: any) => b.text ?? "").join("\n"),
+            : (c.content ?? []).map((b: any) => b.text ?? "").filter(Boolean).join("\n"),
           !!c.is_error,
+          c.content,
         );
   if (p.type === "system" && p.subtype === "task_started")
     a.children.push({
@@ -386,6 +434,104 @@ export function applyClaudeEvent(a: Agent, p: any) {
   }
 }
 
+const ACP_NAMES: Record<string, string> = {
+  execute: "Bash",
+  edit: "Edit",
+  delete: "Edit",
+  move: "Edit",
+  read: "Read",
+  search: "Grep",
+  fetch: "WebFetch",
+};
+/** The tool of an ACP tool call, named like Claude's so the cards read the same. */
+export function acpTool(tc: any) {
+  const raw = tc?.rawInput,
+    cmd = [raw?.command, raw?.CommandLine, raw?.commandLine, raw?.cmd].find((v) => typeof v === "string" && v.trim()),
+    command: string | undefined = cmd ?? (tc?.kind === "execute" && typeof tc?.title === "string" ? tc.title : undefined),
+    name = ACP_NAMES[tc?.kind] ?? (typeof tc?.title === "string" && tc.title.trim() ? tc.title.trim().slice(0, 60) : "Tool"),
+    path = tc?.locations?.[0]?.path,
+    diff = (tc?.content ?? []).find((c: any) => c?.type === "diff"),
+    input: any = command !== undefined && tc?.kind === "execute"
+      ? command
+      : { ...(raw && typeof raw === "object" ? raw : {}), ...(path && !raw?.file_path ? { file_path: path } : {}), ...(diff ? { content: diff.newText } : {}) },
+    summary = command ?? (typeof tc?.title === "string" && tc.title.trim() ? tc.title : toolSummary(input) || String(tc?.kind ?? name));
+  return { name, summary: String(summary), input };
+}
+function acpOutput(tc: any) {
+  const content = (tc?.content ?? []).map((c: any) => (c?.type === "content" ? c.content : c));
+  let text = blockText(content);
+  if (!text && tc?.rawOutput != null) text = typeof tc.rawOutput === "string" ? tc.rawOutput : JSON.stringify(tc.rawOutput);
+  return { text, content };
+}
+/** Maps one ACP `session/update` into the agent's messages. Thoughts stay hidden. */
+export function applyAcpUpdate(a: Agent, u: any, unknown?: (kind: string) => void) {
+  const kind = u?.sessionUpdate;
+  a.updatedAt = Date.now();
+  if (kind === "agent_message_chunk") {
+    const text = blockText(u.content);
+    if (!text) return;
+    const id = ((a as any).acpText ??= `acp-${randomUUID()}`);
+    delta(a, id, text);
+  } else if (kind === "tool_call" || kind === "tool_call_update") {
+    delete (a as any).acpText;
+    const id = String(u.toolCallId ?? "");
+    if (!id) return;
+    let m = a.messages.find((x) => x.id === id);
+    if (!m) {
+      const t = acpTool(u);
+      pushTool(a, id, t.name, t.summary, t.input);
+      m = a.messages.find((x) => x.id === id);
+    } else if (m.tool && u.rawInput != null) {
+      const t = acpTool(u);
+      m.tool.input = clip(typeof t.input === "string" ? t.input : JSON.stringify(t.input, null, 2));
+    }
+    if (u.status === "completed" || u.status === "failed") {
+      const o = acpOutput(u);
+      if (m?.tool) toolOutput(a, id, o.text || (u.status === "failed" ? "Failed" : "(no output)"), u.status === "failed", o.content);
+    }
+  } else if (kind === "plan") {
+    const id = `plan-${(a as any).acpPlan ??= randomUUID()}`,
+      text = "Plan\n" + planText(u.entries),
+      m = a.messages.find((x) => x.id === id);
+    if (m) m.text = text;
+    else push(a, "note", text, id);
+    delete (a as any).acpText;
+  } else if (kind === "current_mode_update") {
+    if (typeof u.currentModeId === "string") {
+      a.mode = u.currentModeId;
+      a.permissionMode = u.currentModeId === "auto" ? "auto" : "manual";
+    }
+  } else if (kind === "usage_update") {
+    if (typeof u.used === "number" && typeof u.size === "number") a.usage = { used: u.used, size: u.size };
+    if (u.cost?.currency === "USD" && typeof u.cost.amount === "number") a.estimatedCostUsd = u.cost.amount;
+  } else if (kind === "session_info_update") {
+    if (typeof u.title === "string" && u.title.trim()) a.title = u.title.trim().slice(0, 100);
+  } else if (kind === "user_message_chunk" || kind === "agent_thought_chunk" || kind === "available_commands_update" || kind === "config_option_update") {
+    // Own messages are already shown; thoughts stay hidden; commands are cached by the workspace.
+  } else if (typeof kind === "string") unknown?.(kind);
+}
+
+/** A terminal chat follows the profile's "Claude in Chrome on by default"
+ *  setting; print mode ignores it, so the flag is given. Only that key is read. */
+function chromeByDefault(configDir: string | undefined) {
+  try {
+    const file = join(configDir ?? homedir(), ".claude.json");
+    return JSON.parse(readFileSync(file, "utf8")).claudeInChromeDefaultEnabled === true;
+  } catch {
+    return false;
+  }
+}
+
+interface AcpAsk {
+  method: string;
+  params: any;
+  /** What the dashboard shows; its id answers the request. */
+  pending: NonNullable<Agent["pending"]>;
+  answer: (r: any) => any;
+  cancelled: any;
+  resolve: (v: any) => void;
+}
+
 export class AgentWorkspace {
   private agents: Agent[] = [];
   private listeners = new Set<() => void>();
@@ -407,6 +553,16 @@ export class AgentWorkspace {
   private codexModes = new Set<string>();
   /** /model and /effort picks for a Codex agent's next turn; Codex keeps them after. */
   private codexPicks = new Map<string, { model?: string; effort?: string }>();
+  /** One `agy acp` process per profile; it serves all of that profile's sessions. */
+  private acp = new Map<string, AcpClient>();
+  /** Agents whose session is open in their profile's process. */
+  private acpLoaded = new Set<string>();
+  /** Agent requests (permission, question) that wait for the user, in order. */
+  private acpAsks = new Map<string, AcpAsk[]>();
+  /** Models, modes and slash commands that agy reported, by profile. */
+  private acpInfo = new Map<string, { models: { id: string; name: string }[]; commands: any[]; modelsAt?: number }>();
+  /** Sign-in checks, by profile. */
+  private acpAuth = new Map<string, { at: number; connected: boolean; error?: string }>();
   /** Control requests in flight, by request id: what each one does. */
   private controlRequests = new Map<string, string>();
   private saved?: ReturnType<typeof setTimeout>;
@@ -450,6 +606,12 @@ export class AgentWorkspace {
     renameSync(path + ".tmp", path);
   }
   snapshot() {
+    for (const a of this.agents)
+      for (const m of a.messages) {
+        const links = messageLinks(m, a.cwd);
+        if (links.length) m.links = links;
+        else delete m.links;
+      }
     return {
       agents: this.agents,
       logins: [...this.logins].map(([profile, l]) => ({
@@ -469,7 +631,8 @@ export class AgentWorkspace {
           this.codexRequests.clear();
           for (const a of this.agents.filter(
             (a) =>
-              a.profile === "codex" && ["running", "waiting"].includes(a.state),
+              this.profile(a.profile).source === "codex" &&
+              ["running", "waiting"].includes(a.state),
           )) {
             a.state = "failed";
             a.error = p.message;
@@ -560,6 +723,360 @@ export class AgentWorkspace {
     }
     return a;
   }
+
+  // ---- Antigravity over ACP ----
+  private acpClient(profile: string) {
+    let c = this.acp.get(profile);
+    if (c?.alive) return c;
+    const store = dirname(this.profile(profile).path);
+    const client: AcpClient = new AcpClient(
+      store,
+      (m, p) => this.acpNotify(profile, m, p),
+      (m, p) => this.acpRequest(profile, m, p),
+      (message) => {
+        if (this.acp.get(profile) !== client) return;
+        this.acp.delete(profile);
+        this.acpAuth.delete(profile);
+        for (const a of this.agents.filter((a) => a.profile === profile)) {
+          this.acpLoaded.delete(a.id);
+          this.acpAsks.delete(a.id);
+          delete (a as any).turnId;
+          if (a.state === "running" || a.state === "waiting") {
+            a.state = "failed";
+            a.error = message;
+            a.pending = undefined;
+          }
+        }
+        if (!this.closed) this.emit();
+      },
+    );
+    this.acp.set(profile, client);
+    return client;
+  }
+  private acpAgent(profile: string, sid: unknown) {
+    return typeof sid === "string" ? this.agents.find((a) => a.profile === profile && a.sid === sid) : undefined;
+  }
+  private acpInfoOf(profile: string) {
+    let i = this.acpInfo.get(profile);
+    if (!i) this.acpInfo.set(profile, (i = { models: [], commands: [] }));
+    return i;
+  }
+  private acpNotify(profile: string, method: string, p: any) {
+    if (this.closed || method !== "session/update") return;
+    const u = p?.update,
+      a = this.acpAgent(profile, p?.sessionId);
+    if (u?.sessionUpdate === "available_commands_update") this.acpInfoOf(profile).commands = u.availableCommands ?? [];
+    if (!a || !u || (a as any).acpReplay) return;
+    applyAcpUpdate(a, u, (k) => this.acp.get(profile)?.unknown(k));
+    this.emit();
+  }
+  /** The agent asks the user: a permission, or a question form. */
+  private acpRequest(profile: string, method: string, p: any): Promise<any> {
+    const a = this.acpAgent(profile, p?.sessionId);
+    if (method === "session/request_permission") {
+      if (!a) return Promise.resolve({ outcome: { outcome: "cancelled" } });
+      const options: any[] = Array.isArray(p.options) ? p.options : [],
+        tc = p.toolCall ?? {},
+        t = acpTool(tc),
+        always = options.some((o) => o?.kind === "allow_always");
+      return this.acpAsk(a, {
+        method: "can_use_tool",
+        params: {
+          tool_name: t.name,
+          display_name: typeof tc.title === "string" && tc.title.trim() ? tc.title.slice(0, 200) : undefined,
+          input: typeof t.input === "string" ? { command: t.input } : t.input,
+          ...(always ? { permission_suggestions: [{ type: "addRules", destination: "session" }] } : {}),
+        },
+        answer: (r) => {
+          const pick = (...kinds: string[]) => {
+            for (const k of kinds) {
+              const o = options.find((o) => o?.kind === k);
+              if (o) return { outcome: { outcome: "selected", optionId: o.optionId } };
+            }
+          };
+          const chosen = !r.allow
+            ? pick("reject_once", "reject_always")
+            : r.always
+              ? pick("allow_always", "allow_once")
+              : pick("allow_once", "allow_always");
+          return chosen ?? { outcome: { outcome: "cancelled" } };
+        },
+        cancelled: { outcome: { outcome: "cancelled" } },
+      });
+    }
+    if (method === "elicitation/create") {
+      if (!a) return Promise.resolve({ action: "cancel" });
+      const props: Record<string, any> = p.requestedSchema?.properties ?? {},
+        keys = Object.keys(props),
+        questions = keys.map((key) => {
+          const d = props[key] ?? {},
+            options: { label: string; description?: string }[] = Array.isArray(d.oneOf)
+              ? d.oneOf.map((o: any) => ({ label: String(o.title ?? o.const), description: String(o.const) }))
+              : Array.isArray(d.enum)
+                ? d.enum.map((v: any) => ({ label: String(v) }))
+                : Array.isArray(d.items?.enum)
+                  ? d.items.enum.map((v: any) => ({ label: String(v) }))
+                  : d.type === "boolean"
+                    ? [{ label: "Yes" }, { label: "No" }]
+                    : [];
+          return { key, d, options, multiSelect: d.type === "array", question: String(d.title ?? d.description ?? key) };
+        });
+      if (!questions.length) return Promise.resolve({ action: "decline" });
+      return this.acpAsk(a, {
+        method: "can_use_tool",
+        params: {
+          tool_name: "AskUserQuestion",
+          input: {
+            questions: questions.map((q) => ({
+              question: q.question,
+              header: q.key.slice(0, 12),
+              options: q.options,
+              multiSelect: q.multiSelect,
+            })),
+          },
+        },
+        answer: (r) => {
+          if (!r.allow) return { action: "decline" };
+          const content: Record<string, any> = {};
+          for (const q of questions) {
+            const v: string[] = r.answers?.[q.question] ?? [];
+            if (!v.length) continue;
+            const byDescription = (l: string) => q.options.find((o) => o.label === l)?.description ?? l;
+            content[q.key] = q.multiSelect
+              ? v.map(byDescription)
+              : q.d.type === "boolean"
+                ? /^(yes|true)$/i.test(v[0]!)
+                : q.d.type === "number" || q.d.type === "integer"
+                  ? Number(v[0])
+                  : byDescription(v[0]!);
+          }
+          return { action: "accept", content };
+        },
+        cancelled: { action: "cancel" },
+      });
+    }
+    // No client fs or terminal methods are offered.
+    const error: any = new Error(`Method not found: ${method}`);
+    error.code = -32601;
+    return Promise.reject(error);
+  }
+  private acpAsk(a: Agent, ask: Omit<AcpAsk, "pending" | "resolve">): Promise<any> {
+    return new Promise((resolve) => {
+      const pending = { id: randomUUID(), method: ask.method, params: ask.params },
+        list = this.acpAsks.get(a.id) ?? [];
+      list.push({ ...ask, pending, resolve });
+      this.acpAsks.set(a.id, list);
+      a.pending ??= pending;
+      a.state = "waiting";
+      a.updatedAt = Date.now();
+      this.emit();
+    });
+  }
+  private acpDropAsks(a: Agent) {
+    for (const ask of this.acpAsks.get(a.id) ?? []) ask.resolve(ask.cancelled);
+    this.acpAsks.delete(a.id);
+  }
+  /** Opens the agent's session in its profile's process: new, or resumed without replay. */
+  private async acpOpen(a: Agent) {
+    const client = this.acpClient(a.profile);
+    await client.ready;
+    if (this.acpLoaded.has(a.id)) return client;
+    const info = this.acpInfoOf(a.profile);
+    let r: any;
+    if (!a.sid) {
+      r = await client.call("session/new", { cwd: a.cwd, mcpServers: [] }, 60000);
+      a.sid = r?.sessionId;
+      if (!a.sid) throw new Error("Antigravity did not start a session");
+    } else {
+      const params = { sessionId: a.sid, cwd: a.cwd, mcpServers: [] };
+      try {
+        r = await client.call("session/resume", params, 60000);
+      } catch (e) {
+        const code = (e as any)?.code;
+        if (code === -32002) throw new Error("This chat was made by another Antigravity app and cannot be opened here");
+        if (authRequired(e)) throw e;
+        // The history replay is not shown again: the chat keeps its messages.
+        (a as any).acpReplay = true;
+        try {
+          r = await client.call("session/load", params, 120000);
+        } finally {
+          delete (a as any).acpReplay;
+        }
+      }
+    }
+    const models: any[] = r?.models?.availableModels ?? [];
+    if (models.length)
+      info.models = models.map((m) => ({ id: String(m.modelId), name: String(m.name ?? m.modelId) }));
+    const current = r?.models?.currentModelId;
+    if (current) a.model = info.models.find((m) => m.id === current)?.name ?? String(current);
+    if (r?.modes?.currentModeId && !a.mode) {
+      a.mode = r.modes.currentModeId;
+      if (!this.acpModes.has(a.id)) a.permissionMode = a.mode === "auto" ? "auto" : "manual";
+    }
+    this.acpLoaded.add(a.id);
+    // Picks made before the session existed.
+    if (this.acpModes.has(a.id)) {
+      this.acpModes.delete(a.id);
+      await this.acpSetMode(a, a.mode ?? "default");
+    }
+    const pick = this.acpModel.get(a.id);
+    if (pick) {
+      this.acpModel.delete(a.id);
+      await this.acpSetModel(a, pick);
+    }
+    return client;
+  }
+  /** Agent modes picked before the session was open, applied when it opens. */
+  private acpModes = new Set<string>();
+  private acpModel = new Map<string, string>();
+  private async acpSetMode(a: Agent, mode: string) {
+    const client = this.acp.get(a.profile);
+    if (!client?.alive || !a.sid || !this.acpLoaded.has(a.id)) return;
+    try {
+      await client.call("session/set_mode", { sessionId: a.sid, modeId: mode });
+    } catch (e) {
+      push(a, "note", `Could not change the mode: ${(e as Error).message.slice(0, 300)}`);
+      this.emit();
+    }
+  }
+  private async acpSetModel(a: Agent, model: string) {
+    const client = this.acp.get(a.profile);
+    if (!client?.alive || !a.sid || !this.acpLoaded.has(a.id)) return;
+    try {
+      await client.call("session/set_model", { sessionId: a.sid, modelId: model });
+      a.model = this.acpInfoOf(a.profile).models.find((m) => m.id === model)?.name ?? model;
+      push(a, "note", `Model set to ${a.model}`);
+    } catch (e) {
+      push(a, "note", `Could not change the model: ${(e as Error).message.slice(0, 300)}`);
+    }
+    this.emit();
+  }
+  /** Sends one prompt and ends the turn when agy answers. */
+  private async acpPrompt(a: Agent, prompt: string, images: string[]) {
+    const client = await this.acpOpen(a),
+      turn = randomUUID(),
+      context = this.shellContext.get(a.id) ?? [],
+      running = context.filter((c) => c.text === undefined);
+    if (running.length) this.shellContext.set(a.id, running);
+    else this.shellContext.delete(a.id);
+    const text = [...context.map((c) => c.text), prompt.trim() ? prompt : ""].filter(Boolean).join("\n\n"),
+      blocks = [
+        ...images.map((id) => ({
+          type: "image",
+          mimeType: uploadType(id),
+          data: readFileSync(uploadPath(id)).toString("base64"),
+        })),
+        ...(text ? [{ type: "text", text }] : []),
+      ];
+    a.turnId = turn;
+    delete (a as any).acpText;
+    delete (a as any).acpPlan;
+    a.state = "running";
+    if (!blocks.length) return this.acpFinish(a, turn, "end_turn");
+    client
+      .call("session/prompt", { sessionId: a.sid, prompt: blocks }, null)
+      .then((r) => this.acpFinish(a, turn, r?.stopReason ?? "end_turn"))
+      .catch((e) => this.acpFinish(a, turn, "error", e));
+  }
+  private acpFinish(a: Agent, turn: string, reason: string, error?: Error) {
+    if (this.closed || a.turnId !== turn) return;
+    delete a.turnId;
+    delete (a as any).acpText;
+    this.acpDropAsks(a);
+    a.pending = undefined;
+    a.updatedAt = Date.now();
+    if (error) {
+      if (authRequired(error)) this.acpAuth.delete(a.profile);
+      a.state = "failed";
+      a.error = authRequired(error) ? "Not signed in to Antigravity. Sign in from the accounts menu." : error.message;
+    } else if (reason === "cancelled") a.state = "stopped";
+    else {
+      a.state = reason === "refusal" ? "failed" : "idle";
+      if (reason === "refusal") a.error = "Antigravity declined to continue";
+      else if (reason === "max_tokens" || reason === "max_turn_requests")
+        push(a, "note", "The reply stopped early: Antigravity reached its limit for this turn");
+      if (a.state === "idle") setAsk(a);
+    }
+    this.emit();
+    if (a.queue.length && a.state !== "failed") void this.next(a);
+  }
+  /** Antigravity models: the ones agy reported for a session, else `agy models` once. */
+  private async acpModels(profile: string) {
+    const info = this.acpInfoOf(profile);
+    if (info.models.length || (info.modelsAt && Date.now() - info.modelsAt < 5 * 60 * 1000)) return info.models;
+    info.modelsAt = Date.now();
+    const out = await new Promise<string>((resolve) => {
+      const env: Record<string, string | undefined> = { ...process.env };
+      for (const k of Object.keys(env)) if (/^(CLAUDE|ANTHROPIC)/.test(k)) delete env[k];
+      for (const k of AGY_ENV) delete env[k];
+      let text = "";
+      const c = spawn(agyBin(), ["models"], { env: env as NodeJS.ProcessEnv }),
+        timer = setTimeout(() => c.kill(), 10000);
+      c.stdout.on("data", (d) => (text = (text + d).slice(0, 100000)));
+      c.stderr.on("data", () => {});
+      c.on("error", () => resolve(""));
+      c.on("close", () => {
+        clearTimeout(timer);
+        resolve(text);
+      });
+    });
+    let list: { id: string; name: string }[] = [];
+    try {
+      const j = JSON.parse(out),
+        rows: any[] = Array.isArray(j) ? j : (j?.models ?? []);
+      list = rows
+        .map((m) => (typeof m === "string" ? { id: m, name: m } : { id: String(m.id ?? m.modelId ?? m.name), name: String(m.name ?? m.displayName ?? m.id) }))
+        .filter((m) => m.id);
+    } catch {
+      list = out
+        .split("\n")
+        .map((l) => l.replace(/^[\s*>\-\u2022]+/, "").trim())
+        .filter((l) => l && !/^(fetching|available|error|please|usage)/i.test(l))
+        .map((l) => ({ id: l, name: l }));
+    }
+    info.models = list.slice(0, 100);
+    return info.models;
+  }
+  private acpModelId(profile: string, wanted: string) {
+    const w = wanted.trim().toLowerCase();
+    return this.acpInfoOf(profile).models.find((m) => m.id.toLowerCase() === w || m.name.toLowerCase() === w)?.id ?? wanted.trim();
+  }
+  /** Signed in when `session/list` is not refused. Cached for a minute. */
+  private async acpSignedIn(profile: string) {
+    const cached = this.acpAuth.get(profile);
+    if (cached && Date.now() - cached.at < 60000) return cached;
+    let client = this.acp.get(profile);
+    const own = !client?.alive;
+    if (own) {
+      const store = dirname(this.profile(profile).path);
+      client = new AcpClient(store, () => {}, () => Promise.reject(new Error("unsupported")), () => {});
+    }
+    let result: { at: number; connected: boolean; error?: string };
+    try {
+      await client!.ready;
+      await client!.call("session/list", {}, 20000);
+      result = { at: Date.now(), connected: true };
+    } catch (e) {
+      result = { at: Date.now(), connected: false, error: authRequired(e) ? undefined : (e as Error).message };
+    } finally {
+      if (own) client!.close();
+    }
+    this.acpAuth.set(profile, result);
+    return result;
+  }
+  /** Gives the idle session's process back. The next message resumes the session. */
+  private acpRelease(a: Agent) {
+    const client = this.acp.get(a.profile);
+    this.acpLoaded.delete(a.id);
+    if (!client?.alive || !a.sid) return;
+    client.call("session/close", { sessionId: a.sid }, 10000).catch(() => {});
+    const open = [...this.acpLoaded].some((id) => this.agents.find((x) => x.id === id)?.profile === a.profile);
+    // The process ends when no session of its profile is open.
+    if (!open) {
+      this.acp.delete(a.profile);
+      setTimeout(() => client.close(), 1000).unref();
+    }
+  }
   private profile(id: string) {
     const profile = this.profiles.find((p) => p.id === id);
     if (!profile) throw new Error("Unknown profile");
@@ -571,6 +1088,8 @@ export class AgentWorkspace {
     delete env["CLAUDE_CODE_ENTRYPOINT"];
     delete env["ANTHROPIC_API_KEY"];
     delete env["ANTHROPIC_AUTH_TOKEN"];
+    // The ids of the chat and server of the agy process that started the daemon.
+    for (const key of AGY_ENV) delete env[key];
     const p = this.profile(profile);
     if (p.source === "claude") {
       const dir = dirname(p.path);
@@ -583,6 +1102,22 @@ export class AgentWorkspace {
   async commands(profile: string, cwd: string) {
     const p = this.profile(profile);
     if (p.source === "claude") return claudeCommands(this.env(profile), dirname(p.path), cwd);
+    if (p.source === "agy") {
+      const models = await this.acpModels(profile),
+        info = this.acpInfoOf(profile),
+        taken = new Set(["model"]);
+      return [
+        { name: "model", description: "Choose a model", hint: "name" },
+        ...models.map((m) => ({ name: `model ${m.id}`, description: m.name })),
+        ...info.commands
+          .filter((c: any) => typeof c?.name === "string" && !taken.has(c.name))
+          .map((c: any) => ({
+            name: String(c.name).replace(/^\//, ""),
+            description: c.description,
+            hint: c.input?.hint,
+          })),
+      ] as SlashCommand[];
+    }
     const rpc = this.rpc();
     await rpc.ready;
     return codexCommands(rpc, cwd);
@@ -591,6 +1126,10 @@ export class AgentWorkspace {
     return Promise.all(
       this.profiles.map(async (p) => {
         try {
+          if (p.source === "agy") {
+            const r = await this.acpSignedIn(p.id);
+            return { profile: p.id, connected: r.connected, ...(r.error ? { error: r.error } : {}) };
+          }
           if (p.source === "codex") {
             const rpc = this.rpc();
             await rpc.ready;
@@ -646,6 +1185,12 @@ export class AgentWorkspace {
   }
   async login(profile: string) {
     const p = this.profile(profile);
+    if (p.source === "agy") {
+      // agy runs its own sign-in; cfind only opens it.
+      this.acpAuth.delete(profile);
+      const started = startInTmux(homedir(), this.agyWords());
+      return { state: "running", terminal: true, pane: started.pane };
+    }
     if (p.source === "codex") {
       const rpc = this.rpc();
       await rpc.ready;
@@ -726,6 +1271,18 @@ export class AgentWorkspace {
       if (!item) return a;
       queued = item;
     }
+    const agyModel = this.profile(a.profile).source === "agy" ? /^\/model\s+(.+)$/.exec(prompt.trim())?.[1] : undefined;
+    if (agyModel && !images.length) {
+      const id = agyModel.trim() === "default" ? undefined : this.acpModelId(a.profile, agyModel);
+      if (!id) push(a, "note", "Uses its default model from the next message");
+      else if (this.acpLoaded.has(a.id)) await this.acpSetModel(a, id);
+      else {
+        this.acpModel.set(a.id, id);
+        push(a, "note", `Uses ${agyModel.trim()} from the next message`);
+      }
+      this.emit();
+      return a;
+    }
     const model = /^\/model\s+(\S+)$/.exec(prompt.trim())?.[1];
     if (model && !images.length && this.profile(a.profile).source !== "codex") {
       this.setModel(a, model);
@@ -797,14 +1354,28 @@ export class AgentWorkspace {
    *  chat can use its terminal. Only between replies. */
   async openInTerminal(id: string) {
     const a = this.get(id);
-    if (this.profile(a.profile).source !== "claude")
-      throw new Error("Only Claude agents open in a terminal");
+    const source = this.profile(a.profile).source;
+    if (source !== "claude" && source !== "agy")
+      throw new Error("Only Claude and Antigravity agents open in a terminal");
     if (
       ["running", "waiting", "queued"].includes(a.state) ||
       this.booting.has(a.id)
     )
       throw new Error("Wait for the reply to finish");
     if (!a.sid) throw new Error("This agent has no session yet");
+    if (source === "agy") {
+      // Two processes must not write one chat, so the session closes first.
+      this.acpDropAsks(a);
+      const client = this.acp.get(a.profile);
+      if (client?.alive && this.acpLoaded.has(a.id))
+        await client.call("session/close", { sessionId: a.sid }, 10000).catch(() => {});
+      this.acpRelease(a);
+      const started = startInTmux(a.cwd, this.agyWords(a.sid, a.mode));
+      this.shellContext.delete(a.id);
+      this.agents = this.agents.filter((x) => x !== a);
+      this.emit();
+      return { profile: a.profile, sid: a.sid, ...started };
+    }
     const child = this.claude.get(a.id);
     if (child) {
       // Removed first, so its exit is not shown as a failure. Two processes must
@@ -835,9 +1406,19 @@ export class AgentWorkspace {
   /** Continues a closed session in a tmux window, with the message as its
    *  first prompt. The message goes through a private file because tmux
    *  refuses commands longer than 16 KB. */
-  resumeInTerminal(profile: string, cwd: string, sid: string, prompt: string) {
-    const codex = this.profile(profile).source === "codex",
+  resumeInTerminal(
+    profile: string,
+    cwd: string,
+    sid: string,
+    prompt: string,
+    place: { session?: string; mode?: string; model?: string } = {},
+  ) {
+    const source = this.profile(profile).source,
+      codex = source === "codex",
       file = join(tmpdir(), `cfind-prompt-${randomUUID()}`);
+    // Without a prompt, Antigravity resumes the chat and waits.
+    if (source === "agy" && !prompt.trim())
+      return { profile, sid, ...startInTmux(resolve(cwd), this.resumeWords(profile, sid, place.mode, place.model), place.session) };
     writeFileSync(file, prompt.replace(/\0/g, ""), { flag: "wx", mode: 0o600 });
     let started;
     try {
@@ -849,13 +1430,72 @@ export class AgentWorkspace {
         file,
         ...(codex
           ? [toolBin(process.env["CFIND_CODEX_BIN"] ?? "codex"), "resume", sid]
-          : [...this.inTerminal(profile), "--resume", sid]),
-      ]);
+          : [
+              ...this.resumeWords(profile, sid, place.mode, place.model),
+              // The next argument is the first message.
+              ...(source === "agy" ? ["-i"] : []),
+            ]),
+      ], place.session);
     } catch (e) {
       rmSync(file, { force: true });
       throw e;
     }
     return { profile, sid, ...started };
+  }
+  /** The command that continues an Antigravity chat in a terminal. Claude's mode
+   *  names are mapped. The model is not passed: agy records display names that
+   *  `--model` may not accept. */
+  private agyWords(sid?: string, mode?: string) {
+    const modes: Record<string, string> = { acceptEdits: "accept-edits", "accept-edits": "accept-edits", plan: "plan", auto: "auto" },
+      flag = mode ? modes[mode] : undefined;
+    return [
+      "env",
+      ...AGY_CHAT_ENV.flatMap((k) => ["-u", k]),
+      toolBin(process.env["CFIND_AGY_BIN"] ?? "agy"),
+      ...(sid ? ["--conversation", sid] : []),
+      ...(flag ? ["--mode", flag] : []),
+    ];
+  }
+  /** The command that continues a Claude session in a terminal. */
+  resumeWords(profile: string, sid: string, mode?: string, model?: string) {
+    if (this.profile(profile).source === "agy") return this.agyWords(sid, mode);
+    return [
+      ...this.inTerminal(profile),
+      "--resume",
+      sid,
+      ...(mode ? ["--permission-mode", mode] : []),
+      ...(model ? ["--model", model] : []),
+    ];
+  }
+  /** Claude agents whose process waits between replies, for the sleep check. */
+  sleepable() {
+    return this.agents.filter(
+      (a) =>
+        (this.claude.has(a.id) || this.acpLoaded.has(a.id)) &&
+        !["running", "waiting", "queued"].includes(a.state) &&
+        !this.booting.has(a.id) &&
+        !a.pending &&
+        !a.queue.length &&
+        !this.shellContext.has(a.id) &&
+        !a.children.some((c) => c.state === "running"),
+    );
+  }
+  /** Stops an idle agent's Claude process. The next message resumes the session. */
+  sleepAgent(id: string) {
+    const a = this.get(id),
+      child = this.claude.get(id);
+    if (this.acpLoaded.has(id) && this.sleepable().includes(a)) {
+      this.acpRelease(a);
+      a.asleep = true;
+      this.emit();
+      return;
+    }
+    if (!child || !this.sleepable().includes(a)) return;
+    // Removed first, so its exit is not shown as a failure.
+    this.claude.delete(id);
+    child.kill("SIGTERM");
+    a.asleep = true;
+    this.emit();
   }
   /** Claude in a tmux window: the tmux server's environment may hold another
    *  profile's settings. */
@@ -868,6 +1508,7 @@ export class AgentWorkspace {
         "CLAUDE_CODE_ENTRYPOINT",
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
+        ...AGY_ENV,
         ...(dir ? [] : ["CLAUDE_CONFIG_DIR"]),
       ].flatMap((k) => ["-u", k]),
       ...(dir ? [`CLAUDE_CONFIG_DIR=${dir}`] : []),
@@ -877,6 +1518,16 @@ export class AgentWorkspace {
   /** Auto runs commands without asking; manual asks before each one. */
   setMode(id: string, mode: string) {
     const a = this.get(id);
+    if (this.profile(a.profile).source === "agy") {
+      const id = mode === "manual" ? "default" : mode;
+      if (!["default", "accept-edits", "auto", "plan"].includes(id)) throw new Error("Unknown mode");
+      a.mode = id;
+      a.permissionMode = id === "auto" ? "auto" : "manual";
+      if (this.acpLoaded.has(a.id)) void this.acpSetMode(a, id);
+      else this.acpModes.add(a.id);
+      this.emit();
+      return a;
+    }
     if (mode !== "auto" && mode !== "manual") throw new Error("Unknown mode");
     const child = this.claude.get(a.id);
     if (this.profile(a.profile).source === "codex") {
@@ -979,6 +1630,14 @@ export class AgentWorkspace {
       await this.rpc().call("turn/interrupt", { threadId: a.sid, turnId: a.turnId });
       return a;
     }
+    if (this.profile(a.profile).source === "agy") {
+      const client = this.acp.get(a.profile);
+      if (!client?.alive || !a.sid || !a.turnId) throw new Error("No active Antigravity reply to stop");
+      // The prompt then ends as cancelled, which sends the queue.
+      client.notification("session/cancel", { sessionId: a.sid });
+      this.acpDropAsks(a);
+      return a;
+    }
     const child = this.claude.get(a.id);
     if (!child) throw new Error("No active Claude reply to stop");
     // Claude ends the turn with a result event, which sends the queue.
@@ -1058,6 +1717,9 @@ export class AgentWorkspace {
         this.codexModes.delete(a.id);
         this.codexPicks.delete(a.id);
         a.turnId = r.turn.id;
+      } else if (this.profile(a.profile).source === "agy") {
+        delete a.asleep;
+        await this.acpPrompt(a, prompt, images);
       } else {
         let child = this.claude.get(a.id);
         if (!child) {
@@ -1077,11 +1739,13 @@ export class AgentWorkspace {
           ];
           if (a.sid) args.push("--resume", a.sid);
           if (a.pickedModel) args.push("--model", a.pickedModel);
+          if (chromeByDefault(this.env(a.profile)["CLAUDE_CONFIG_DIR"])) args.push("--chrome");
           child = spawn(process.env["CFIND_CLAUDE_BIN"] ?? "claude", args, {
             cwd: a.cwd,
             env: this.env(a.profile),
           });
           this.claude.set(a.id, child);
+          delete a.asleep;
           const agentProcess = child;
           let stderr = "";
           createInterface({ input: child.stdout }).on("line", (line) => {
@@ -1181,7 +1845,9 @@ export class AgentWorkspace {
       }
     } catch (e) {
       a.state = "failed";
-      a.error = (e as Error).message;
+      const signedOut = this.profile(a.profile).source === "agy" && authRequired(e);
+      a.error = signedOut ? "Not signed in to Antigravity. Sign in from the accounts menu." : (e as Error).message;
+      if (signedOut) this.acpAuth.delete(a.profile);
     } finally {
       this.booting.delete(a.id);
       this.emit();
@@ -1226,6 +1892,12 @@ export class AgentWorkspace {
                 };
       this.rpc().respond(p.id, result);
       this.resolveCodexRequest(a, p.id);
+    } else if (this.profile(a.profile).source === "agy") {
+      const list = this.acpAsks.get(a.id) ?? [],
+        ask = list.find((x) => x.pending.id === p.id);
+      if (!ask) throw new Error("This request changed or expired. Answer the current request.");
+      this.acpAsks.set(a.id, list.filter((x) => x !== ask));
+      ask.resolve(ask.answer(answer));
     } else {
       const input = p.params.input ?? {},
         // Only session-scoped rules; saving rules to settings files stays in the terminal.
@@ -1282,7 +1954,8 @@ export class AgentWorkspace {
           ? said[0]![1]!
           : said.map(([q, v]) => `${q}: ${v}`).join("\n"),
       );
-    if (this.profile(a.profile).source !== "codex") a.pending = undefined;
+    if (this.profile(a.profile).source === "agy") a.pending = this.acpAsks.get(a.id)?.[0]?.pending;
+    else if (this.profile(a.profile).source !== "codex") a.pending = undefined;
     a.state = a.pending ? "waiting" : "running";
     a.updatedAt = Date.now();
     this.emit();
@@ -1295,6 +1968,10 @@ export class AgentWorkspace {
       const rpc = this.rpc();
       await rpc.ready;
       await rpc.call("turn/interrupt", { threadId: a.sid, turnId: a.turnId });
+    } else if (this.profile(a.profile).source === "agy") {
+      const client = this.acp.get(a.profile);
+      if (client?.alive && a.sid && a.turnId) client.notification("session/cancel", { sessionId: a.sid });
+      this.acpDropAsks(a);
     } else {
       this.claude.get(id)?.kill("SIGTERM");
       this.claude.delete(id);
@@ -1311,6 +1988,7 @@ export class AgentWorkspace {
       throw new Error("Stop the agent before removing its card");
     this.claude.get(id)?.kill();
     this.claude.delete(id);
+    if (this.acpLoaded.has(id)) this.acpRelease(a);
     this.agents = this.agents.filter((a) => a.id !== id);
     this.emit();
   }
@@ -1320,6 +1998,7 @@ export class AgentWorkspace {
     if (this.saved) clearTimeout(this.saved);
     if (this.dirty) this.persist();
     this.codex?.close();
+    for (const c of this.acp.values()) c.close();
     for (const c of this.claude.values()) c.kill();
     for (const c of this.shells) {
       try {

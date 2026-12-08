@@ -5,30 +5,47 @@
  * anything makes the tool look hung, so each host resolves independently and
  * the interface is told to redraw when one lands.
  */
-import { searchLocalTranscripts, type Session } from "./store.ts";
+import { type Session } from "./store.ts";
+import { localSearch, type LocalSearch } from "./searchpool.ts";
 import { hostDisplayName, searchRemoteTranscripts } from "./remote.ts";
 import { debug } from "./debug.ts";
 
 type HostError = [host: string, message: string];
 
+export type SearchScope = "local" | "remote" | "all";
+export interface SearchOptions {
+  scope?: SearchScope;
+  /** Stops the local wait and kills the ssh children. */
+  signal?: AbortSignal;
+  local?: LocalSearch;
+}
+
 export class Search {
-  sessions: Session[];
+  sessions: Session[] = [];
   errors: HostError[] = [];
   pending: string[];
   private readonly done: Promise<void>;
   private listeners: (() => void)[] = [];
 
-  constructor(query = "", hosts: string[] = [], onUpdate: () => void = () => {}) {
-    this.sessions = searchLocalTranscripts(query);
+  constructor(query = "", allHosts: string[] = [], onUpdate: () => void = () => {}, options: SearchOptions = {}) {
+    const { scope = "all", signal, local = localSearch } = options,
+      hosts = scope === "local" ? [] : allHosts;
     this.pending = hosts.map(hostDisplayName);
     if (onUpdate) this.listeners.push(onUpdate);
-    debug(`search started: ${this.sessions.length} local results, ${hosts.length} remote hosts`);
+    debug(`search started: scope ${scope}, ${hosts.length} remote hosts`);
 
-    this.done = Promise.all(
+    const localDone = scope === "remote"
+      ? Promise.resolve()
+      : local.search(query, signal).then((rows) => {
+          this.sessions = [...this.sessions, ...rows].sort((a, b) => b.mtime - a.mtime);
+          debug(`local search returned ${rows.length} results`);
+          this.notify();
+        });
+    const remoteDone = Promise.all(
       hosts.map(async (spec) => {
         const label = hostDisplayName(spec);
         try {
-          const rows = await searchRemoteTranscripts(spec, query);
+          const rows = await searchRemoteTranscripts(spec, query, signal);
           this.sessions = [...this.sessions, ...rows].sort((a, b) => b.mtime - a.mtime);
           debug(`${label}: remote search returned ${rows.length} results`);
         } catch (error) {
@@ -43,6 +60,8 @@ export class Search {
     ).then(() => {
       debug(`remote searches completed: ${hosts.length - this.errors.length} succeeded, ${this.errors.length} failed`);
     });
+    this.done = Promise.all([localDone, remoteDone]).then(() => {});
+    this.done.catch(() => {});
   }
 
   subscribe(listener: () => void): () => void {

@@ -615,3 +615,35 @@ test("a cfind title call shows as a grey note, not a command row", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a ! command shows as one Shell row with its output, not raw tags", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cfind-chat-")),
+    path = join(dir, "s.jsonl");
+  const user = (uuid: string, content: string) => ({ type: "user", uuid, message: { content } });
+  try {
+    writeFileSync(
+      path,
+      jsonl([
+        // Claude Code: the command and its output are two turns.
+        user("u1", "<bash-input>aws ec2 delete-volume --volume-id vol-0abc && echo DELETED</bash-input>"),
+        user("u2", "<bash-stdout>DELETED</bash-stdout><bash-stderr></bash-stderr>"),
+        user("u3", "<bash-input>sudo ls</bash-input>"),
+        user("u4", "<bash-stdout></bash-stdout><bash-stderr>sudo: a terminal is required</bash-stderr>"),
+        // The dashboard: one turn, with < > & escaped.
+        user("u5", "<bash-input>echo a &gt; b &amp;&amp; cat b</bash-input>\n<bash-stdout>(Bash completed with no output)</bash-stdout><bash-stderr></bash-stderr>"),
+        // Output whose command was not kept gets its own row.
+        user("u6", "<bash-stdout>orphan</bash-stdout><bash-stderr></bash-stderr>"),
+      ]),
+    );
+    const rows = readConversation(path).messages.map((m) => [m.role, m.text, m.tool?.name, m.tool?.input, m.tool?.output, m.tool?.error]);
+    assert.deepEqual(rows, [
+      ["tool", "! aws ec2 delete-volume --volume-id vol-0abc && echo DELETED", "Shell", "aws ec2 delete-volume --volume-id vol-0abc && echo DELETED", "DELETED", undefined],
+      ["tool", "! sudo ls", "Shell", "sudo ls", "sudo: a terminal is required", true],
+      ["tool", "! echo a > b && cat b", "Shell", "echo a > b && cat b", "(Bash completed with no output)", undefined],
+      ["tool", "! command output", "Shell", "", "orphan", undefined],
+    ]);
+    assert.ok(!JSON.stringify(rows).includes("<bash-"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

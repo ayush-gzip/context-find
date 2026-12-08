@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { debug } from "./debug.ts";
-import { sanitizeTerminalText, type Line, type Session, type Style } from "./store.ts";
+import { sanitizeTerminalText, type Line, type Session, type Source, type Style } from "./store.ts";
 
 export type RemoteOS = "posix" | "windows";
 
@@ -213,6 +213,7 @@ function runRemoteAgent(
   spec: string,
   args: string[],
   timeoutMs = 90_000,
+  signal?: AbortSignal,
 ): Promise<unknown> {
   const remote = remoteAgentCommand(spec, args);
   const [command, ...argv] = buildSshArgv(spec, remote);
@@ -221,7 +222,18 @@ function runRemoteAgent(
   const operation = args[0]?.replace(/^--/, "") ?? "agent";
   debug(`${label}: remote ${operation} started`);
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error("cancelled"));
+    // Before ssh starts: if it throws, no ssh process is left behind.
+    const source = readAgentSource();
     const child = spawn(command!, argv, { stdio: ["pipe", "pipe", "pipe"] });
+    const onAbort = () => {
+      clearTimeout(timer);
+      child.kill("SIGKILL");
+      debug(`${label}: killed, search cancelled`);
+      reject(new Error("cancelled"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    child.once("close", () => signal?.removeEventListener("abort", onAbort));
     let stdout = "";
     let stderr = "";
     let killedForSize = false;
@@ -289,7 +301,7 @@ function runRemoteAgent(
       }
     });
 
-    child.stdin.end(readAgentSource());
+    child.stdin.end(source);
   });
 }
 
@@ -310,8 +322,8 @@ export function validateRemoteSessions(data: unknown, spec: string): Session[] {
       Number.isFinite((item as Record<string, unknown>).mtime)
     ) {
       const row = item as Record<string, unknown>;
-      const source = (row.source === "codex" || row.source === "claude")
-        ? (row.source as "claude" | "codex")
+      const source = (row.source === "codex" || row.source === "claude" || row.source === "agy")
+        ? (row.source as Source)
         : "claude";
       sessions.push({
         path: row.path as string,
@@ -367,8 +379,9 @@ export function validateRenderLines(data: unknown): Line[] {
 export async function searchRemoteTranscripts(
   spec: string,
   query = "",
+  signal?: AbortSignal,
 ): Promise<Session[]> {
-  const result = await runRemoteAgent(spec, ["--scan", query]);
+  const result = await runRemoteAgent(spec, ["--scan", query], undefined, signal);
   return validateRemoteSessions(result, spec);
 }
 

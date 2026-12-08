@@ -11,11 +11,26 @@ import {
   writeFileSync,
   type FSWatcher,
 } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { codexRoots, projectsRoots } from "./store.ts";
+import {
+  agyDbs,
+  agyProfile,
+  agyRoots,
+  agyStamp,
+  isFinal,
+  openAgy,
+  readMeta,
+  readRequests,
+  readSteps,
+  readSummary,
+} from "./agy.ts";
+import { CodexLoaded } from "./codex.ts";
 import { stripPasteTags } from "./conversation.ts";
+import type { choicesOf } from "./collector.ts";
 import {
   askCommand,
   askReply,
@@ -27,7 +42,7 @@ import {
 export interface Profile {
   id: string;
   label: string;
-  source: "claude" | "codex";
+  source: "claude" | "codex" | "agy";
   path: string;
 }
 export interface Tokens {
@@ -81,7 +96,10 @@ export interface ObservedSession {
   usageAvailable: boolean;
   /** The turn ended and the agent waits for the user's answer to this. */
   ask?: string;
+  /** Claude's question menu (AskUserQuestion) waits in this session's tmux pane. */
+  choices?: Choices;
 }
+export type Choices = NonNullable<ReturnType<typeof choicesOf>>;
 export interface LiveRecord {
   profile: string;
   sessionId: string;
@@ -91,6 +109,8 @@ export interface LiveRecord {
   tmux: string;
   status: string;
   updatedAt: number;
+  /** "interactive" for a Claude terminal. */
+  kind?: string;
 }
 interface Copies {
   tokens: Tokens;
@@ -111,6 +131,14 @@ interface FileState {
    *  the end of the latest reply. */
   ask?: string;
   reply?: string;
+  /** Antigravity: the first step to read again, the last model request counted,
+   *  the title candidates, and whether the last step waits or runs. */
+  agyFrom?: number;
+  gen?: number;
+  prompt?: string;
+  checkpoint?: string;
+  waiting?: boolean;
+  busy?: boolean;
 }
 export const zero = (): Tokens => ({
   input: 0,
@@ -187,6 +215,16 @@ export function dashboardProfiles(): Profile[] {
       source: "codex",
       path: realpathSync(path),
     });
+  // Antigravity: the CLI and the app keep separate stores, each its own profile.
+  for (const root of agyRoots()) {
+    const { id, label } = agyProfile(root);
+    profiles.push({
+      id,
+      label,
+      source: "agy",
+      path: realpathSync(join(root, "conversations")),
+    });
+  }
   return profiles;
 }
 
@@ -245,7 +283,7 @@ function freshFile(
     slot: {},
     cumulative: zero(),
     session: {
-      id: basename(path, ".jsonl"),
+      id: basename(path).replace(/\.(jsonl|db)$/, ""),
       profile: profile.id,
       source: profile.source,
       path,
@@ -313,6 +351,78 @@ function watchAsk(f: FileState, row: any) {
       name(f.session, titleCommand(command));
     } catch {}
 }
+/** Reads what is new in an Antigravity chat: steps, model requests and the summary agy keeps. */
+function readAgy(f: FileState, store: string, now: { mtime: number }) {
+  const s = f.session,
+    h = openAgy(s.path);
+  try {
+    const meta = readMeta(h);
+    s.cwd = meta.workspaces[0] ?? s.cwd;
+    if (meta.created) s.startedAt = meta.created;
+    if (meta.parent) s.parent = meta.parent;
+    const steps = readSteps(h, f.agyFrom ?? 0);
+    for (const step of steps) {
+      if (step.user) {
+        f.ask = f.reply = undefined;
+        f.prompt ??= step.user.text.slice(0, 220);
+      }
+      if (step.title) f.checkpoint = step.title.slice(0, 220);
+      if (step.user || step.agent) s.lastActive = Math.max(s.lastActive ?? 0, step.time);
+      if (step.agent) f.reply = step.agent.slice(-REPLY);
+      if (step.tool?.name === "run_command" && step.tool.command) {
+        f.ask = askCommand(step.tool.command) ?? f.ask;
+        name(s, titleCommand(step.tool.command));
+      }
+    }
+    const open = steps.find((x) => !isFinal(x.status)),
+      last = steps.at(-1);
+    if (last) {
+      f.agyFrom = open?.idx ?? last.idx + 1;
+      f.waiting = last.pending;
+      f.busy = !isFinal(last.status);
+    }
+    const day = new Date(now.mtime).toLocaleDateString("en-CA");
+    for (const r of readRequests(h, f.gen ?? -1)) {
+      f.gen = r.idx;
+      if (r.model) s.model = r.model;
+      const tokens: Tokens = {
+        input: count(r.input),
+        output: count(r.output),
+        cached: count(r.cacheRead),
+        created: count(r.cacheWrite),
+        reasoning: count(r.thinking),
+      };
+      s.usageAvailable = true;
+      add(s.tokens, tokens);
+      const key = day + "|" + s.model,
+        bucket = (f.buckets[key] ??= { day, model: s.model, tokens: zero() });
+      add(bucket.tokens, tokens);
+    }
+  } finally {
+    h.close();
+  }
+  const sum = readSummary(store, s.id);
+  if (sum?.parent && !s.parent) s.parent = sum.parent;
+  if (!s.named) {
+    const title = sum?.title || f.checkpoint || f.prompt;
+    if (title) s.title = title;
+  }
+  s.updatedAt = Math.max(s.updatedAt, now.mtime, sum?.modified ?? 0);
+  s.state = f.waiting
+    ? "waiting"
+    : sum?.status === "RUNNING" || sum?.status === "BUSY"
+      ? "running"
+      : sum?.status === "CANCELING"
+        ? "stopped"
+        : sum?.status
+          ? "idle"
+          : f.busy
+            ? "running"
+            : f.agyFrom === undefined
+              ? "unknown"
+              : "idle";
+}
+
 function consume(f: FileState, row: any, mtime: number) {
   if (!object(row)) return;
   const s = f.session,
@@ -324,7 +434,11 @@ function consume(f: FileState, row: any, mtime: number) {
   if (row.type === "session_meta" && object(row.payload)) {
     s.id = row.payload.id ?? row.payload.session_id ?? s.id;
     s.cwd = row.payload.cwd ?? s.cwd;
-    const parent = row.payload.source?.subagent?.thread_spawn?.parent_thread_id;
+    // Codex 0.166 also writes it at the top, for example on the threads of its
+    // automatic approval reviews ("guardian").
+    const parent =
+      row.payload.source?.subagent?.thread_spawn?.parent_thread_id ??
+      row.payload.parent_thread_id;
     if (typeof parent === "string") s.parent = parent;
   }
   if (row.type === "turn_context" && typeof row.payload?.model === "string")
@@ -452,7 +566,13 @@ export class Monitor {
   private notifiedAt = 0;
   private nudged = false;
   private signals = new Map<string, { ino: number; mtime: number; size: number; value: any }>();
-  constructor(options: { roots?: Profile[]; dataDir?: string } = {}) {
+  /** Codex threads the shared helper holds in memory: the Codex windows that are open. */
+  private loaded: CodexLoaded;
+  constructor(options: { roots?: Profile[]; dataDir?: string; loadedEvery?: number } = {}) {
+    this.loaded = new CodexLoaded(() => {
+      this.nudged = true;
+      this.soon();
+    }, options.loadedEvery);
     this.roots = options.roots ?? dashboardProfiles();
     this.dataDir = options.dataDir ?? monitorDir();
     try {
@@ -486,6 +606,7 @@ export class Monitor {
           this.watched.add(root.path);
         } catch {}
       void this.refresh();
+      if (this.roots.some((p) => p.source === "codex")) this.loaded.start();
       this.timer = setInterval(() => {
         void this.refresh();
       }, 1500);
@@ -518,6 +639,7 @@ export class Monitor {
   stop() {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    this.loaded.stop();
     for (const w of this.watchers) w.close();
     this.watchers = [];
     this.watched.clear();
@@ -553,6 +675,19 @@ export class Monitor {
     this.errors = [];
     let changed = false;
     for (const profile of this.roots) {
+      if (profile.source === "agy") {
+        // A few small files: they are checked on every tick.
+        walked.add(profile.id);
+        for (const path of agyDbs(profile.path)) {
+          active.add(path);
+          try {
+            if (this.collectAgy(profile, path)) changed = true;
+          } catch (e) {
+            this.errors.push(`${basename(path)}: ${(e as Error).message}`);
+          }
+        }
+        continue;
+      }
       const walk = full || !this.watched.has(profile.path),
         paths = walk ? filesUnder(profile.path) : [];
       if (walk) walked.add(profile.id);
@@ -630,6 +765,26 @@ export class Monitor {
       try {
         listener();
       } catch {}
+  }
+  /** One Antigravity chat. It is read again when the chat, its log or the store's
+   *  summary file changes. */
+  private collectAgy(profile: Profile, path: string): boolean {
+    const store = dirname(profile.path),
+      now = agyStamp(path);
+    let summary = { size: 0, mtime: 0 };
+    try {
+      summary = agyStamp(join(store, "conversation_summaries.db"));
+    } catch {}
+    const size = now.size + summary.size,
+      mtime = Math.max(now.mtime, summary.mtime);
+    let f = this.cache[path];
+    if (!f || f.ino !== now.ino)
+      this.cache[path] = f = freshFile(profile, path, now.mtime, now.ino);
+    if (f.size === size && f.mtime === mtime) return false;
+    readAgy(f, store, now);
+    f.size = size;
+    f.mtime = mtime;
+    return true;
   }
   private save() {
     mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
@@ -716,6 +871,9 @@ export class Monitor {
           if (typeof r.pid !== "number" || typeof r.sessionId !== "string")
             continue;
           process.kill(r.pid, 0);
+          // A reused pid must not keep a closed chat open: records written to the
+          // data dir are checked against the process start time.
+          if (!profile && typeof r.procStart === "string" && !this.sameProcess(r.pid, r.procStart)) continue;
           out.push({
             profile: profile || String(r.profile ?? ""),
             sessionId: r.sessionId,
@@ -724,11 +882,44 @@ export class Monitor {
             tmux: String(r.tmux ?? "").match(/%\d+$/)?.[0] ?? "",
             status: String(r.status ?? ""),
             updatedAt: count(r.updatedAt),
+            kind: typeof r.kind === "string" ? r.kind : undefined,
           });
         } catch {}
       }
     }
+    // Antigravity's hooks cannot see an approval menu, so the chat's own file does.
+    if (out.some((r) => r.profile.startsWith("agy"))) {
+      const waiting = new Set(
+        Object.values(this.cache)
+          .filter((f) => f.waiting && f.session.source === "agy")
+          .map((f) => f.session.profile + "|" + f.session.id),
+      );
+      for (const r of out)
+        if (waiting.has(r.profile + "|" + r.sessionId)) r.status = "waiting";
+    }
     return out;
+  }
+  private procChecks = new Map<string, { ok: boolean; at: number }>();
+  /** Whether the process still started at that time. Cached for 30 s: it runs ps. */
+  private sameProcess(pid: number, start: string) {
+    const key = pid + "|" + start,
+      known = this.procChecks.get(key);
+    if (known && Date.now() - known.at < 30000) return known.ok;
+    let ok = true;
+    try {
+      const now = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+        encoding: "utf8",
+        timeout: 3000,
+        stdio: ["ignore", "pipe", "ignore"],
+        env: { ...process.env, TZ: "UTC" },
+      });
+      ok = now.replace(/\s+/g, " ").trim() === start.replace(/\s+/g, " ").trim();
+    } catch {
+      ok = false;
+    }
+    if (this.procChecks.size > 200) this.procChecks.clear();
+    this.procChecks.set(key, { ok, at: Date.now() });
+    return ok;
   }
   live(profile: string, sessionId: string) {
     return this.liveRecords().find(
@@ -873,6 +1064,7 @@ export class Monitor {
             ? "stale"
             : a.state;
         s.updatedAt = Math.max(s.updatedAt, a.updatedAt);
+        if (a.choices && !a.agentId) s.choices = a.choices;
       }
     }
     const states: Record<string, string> = {
@@ -884,6 +1076,14 @@ export class Monitor {
       waiting: "waiting",
       waiting_for_input: "waiting",
     };
+    // A Codex window cannot write a live record (its hook runs in the shared
+    // helper), so the helper's loaded threads stand in for it.
+    for (const [id, state] of this.loaded.states())
+      for (const s of byId.get(id) ?? [])
+        if (s.source === "codex") {
+          s.state = state;
+          s.open = true;
+        }
     for (const live of this.liveRecords()) {
       const s = find(live.sessionId, live.profile);
       if (!s) continue;
@@ -893,6 +1093,9 @@ export class Monitor {
       s.tmux = !!live.tmux || undefined;
       s.updatedAt = Math.max(s.updatedAt, live.updatedAt);
     }
+    // Only a menu that waits in a tmux pane can be answered from a card.
+    for (const s of sessions)
+      if (s.choices && !(s.tmux && s.state === "waiting")) delete s.choices;
     // Once the turn has ended: the agent's own `cfind ask`, else its last paragraph.
     // This holds while a background command still runs, too.
     for (const s of sessions) {
