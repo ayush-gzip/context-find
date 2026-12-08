@@ -7,6 +7,7 @@ import {
   renameSync,
   writeFileSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { monitorDir } from "./monitor.ts";
@@ -34,6 +35,10 @@ export function recordSignal(
     SubagentStart: "running",
     SubagentStop: "complete",
   };
+  const choices =
+    event === "PreToolUse" || event === "PermissionRequest"
+      ? choicesOf(input)
+      : undefined;
   const signal = {
     kind,
     profile,
@@ -43,7 +48,8 @@ export function recordSignal(
     event,
     cwd: input.cwd ?? input.workspace?.current_dir,
     model: input.model?.display_name ?? input.model?.id,
-    state: states[event] ?? "unknown",
+    state: choices ? "waiting" : (states[event] ?? "unknown"),
+    ...(choices ? { choices } : {}),
     updatedAt: Date.now(),
     ...(kind === "statusline"
       ? {
@@ -62,6 +68,31 @@ export function recordSignal(
     temp = path + `.${process.pid}.tmp`;
   writeFileSync(temp, JSON.stringify(signal), { mode: 0o600 });
   renameSync(temp, path);
+}
+
+/** The questions of an AskUserQuestion that waits in a terminal, for an answer
+ *  card. Both PreToolUse and PermissionRequest carry them. The next hook event
+ *  of the session replaces the signal, so an answered question goes away by
+ *  itself. Only what the card shows, cut to fixed sizes. */
+export function choicesOf(input: any) {
+  if (input.tool_name !== "AskUserQuestion") return;
+  const questions = input.tool_input?.questions;
+  if (!Array.isArray(questions) || !questions.length) return;
+  const text = (v: unknown, max: number) => String(v ?? "").slice(0, max);
+  const kept = questions.slice(0, 4).map((q: any) => ({
+    header: text(q?.header, 60),
+    question: text(q?.question, 1000),
+    multiSelect: q?.multiSelect === true,
+    options: (Array.isArray(q?.options) ? q.options : [])
+      .slice(0, 8)
+      .map((o: any) => ({
+        label: text(o?.label, 200),
+        description: text(o?.description, 500),
+      })),
+  }));
+  // PermissionRequest has no tool_use_id; both events must give the same id.
+  const id = createHash("sha256").update(JSON.stringify(kept)).digest("hex").slice(0, 16);
+  return { id, questions: kept };
 }
 
 export function installClaudeProfile(
@@ -117,11 +148,79 @@ export function installClaudeProfile(
         ],
       });
   }
+  addTodoHook(settings);
   const temp = path + ".cfind-tmp";
   writeFileSync(temp, JSON.stringify(settings, null, 2) + "\n", {
     mode: 0o600,
   });
   renameSync(temp, path);
+}
+
+/** A SessionStart hook that gives each new chat its project's open goals and
+ *  questions. It runs in step, not async, because its output is the context. */
+function addTodoHook(settings: any) {
+  const cli = fileURLToPath(new URL("./cli.js", import.meta.url)),
+    command = `${quoteForPosixShell(process.execPath)} ${quoteForPosixShell(cli)} todo --hook`;
+  settings.hooks ??= {};
+  const entries = (settings.hooks.SessionStart ??= []);
+  if (!entries.some((e: any) => e.hooks?.some((h: any) => h.command?.includes("todo --hook"))))
+    entries.push({ hooks: [{ type: "command", command, timeout: 5 }] });
+}
+
+/** The same hook for Codex, in `$CODEX_HOME/hooks.json`. Codex asks once to trust it. */
+export function installCodexHooks(codexHome: string) {
+  mkdirSync(codexHome, { recursive: true });
+  const path = join(codexHome, "hooks.json"),
+    settings = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+  addTodoHook(settings);
+  const temp = path + ".cfind-tmp";
+  writeFileSync(temp, JSON.stringify(settings, null, 2) + "\n", { mode: 0o600 });
+  renameSync(temp, path);
+}
+
+/** The hooks that tell cfind about each Antigravity chat, as one entry named
+ *  "cfind" in `<gemini dir>/config/hooks.json`. Other entries stay as they are, and
+ *  the file keeps its indent. The first change saves the old file beside it. */
+export function installAgyHooks(
+  geminiDir = process.env["ANTIGRAVITY_GEMINI_DIR"] || join(homedir(), ".gemini"),
+  dataDir = monitorDir(),
+) {
+  const dir = join(geminiDir, "config"),
+    path = join(dir, "hooks.json"),
+    original = existsSync(path) ? readFileSync(path, "utf8") : undefined;
+  let hooks: any = {};
+  if (original?.trim()) {
+    try {
+      hooks = JSON.parse(original);
+    } catch {
+      throw new Error(`${path} is not valid JSON, so cfind left it alone`);
+    }
+    if (!hooks || typeof hooks !== "object" || Array.isArray(hooks))
+      throw new Error(`${path} is not a JSON object, so cfind left it alone`);
+  }
+  const script = fileURLToPath(new URL("./agyhook.js", import.meta.url)),
+    handler = {
+      type: "command",
+      command: `${quoteForPosixShell(process.execPath)} ${quoteForPosixShell(script)} ${quoteForPosixShell(dataDir)}`,
+      timeout: 5,
+    },
+    entry = {
+      enabled: true,
+      SessionStart: [handler],
+      PreToolUse: [{ matcher: "*", hooks: [handler] }],
+      PreInvocation: [handler],
+      Stop: [handler],
+    };
+  if (JSON.stringify(hooks["cfind"]) === JSON.stringify(entry)) return false;
+  hooks["cfind"] = entry;
+  const indent = /^\n?([ \t]+)"/m.exec(original ?? "")?.[1] ?? "  ";
+  mkdirSync(dir, { recursive: true });
+  if (original !== undefined && !existsSync(path + ".cfind-backup"))
+    writeFileSync(path + ".cfind-backup", original, { mode: 0o600 });
+  const temp = path + ".cfind-tmp";
+  writeFileSync(temp, JSON.stringify(hooks, null, indent) + "\n", { mode: 0o600 });
+  renameSync(temp, path);
+  return true;
 }
 
 if (

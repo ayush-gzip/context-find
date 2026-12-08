@@ -10,6 +10,7 @@ import { StringDecoder } from "node:string_decoder";
 import { homedir } from "node:os";
 import { join, basename, dirname, resolve, sep } from "node:path";
 import { debug } from "./debug.ts";
+import { agyDbs, agyRoots, agyStamp, readChat, type AgyStep } from "./agy.ts";
 
 /** Preambles Claude Code injects into a user turn. Never what the human typed. */
 const SKIP_PREFIXES = [
@@ -35,7 +36,7 @@ const CODEX_SKIP_PREFIXES = [
   "<INSTRUCTIONS>", "<recommended_plugins>",
 ];
 
-export const SOURCES = ["claude", "codex"] as const;
+export const SOURCES = ["claude", "codex", "agy"] as const;
 export type Source = (typeof SOURCES)[number];
 
 export type Style = "user" | "assistant" | "tool" | "meta" | "text";
@@ -94,34 +95,45 @@ function isDir(path: string): boolean {
 
 type Found = [path: string, source: Source];
 
-export function transcripts(root?: string): Found[] {
+/** The transcript stores to scan. A search worker has none of the main thread's
+ *  module state (--extra-dir, env), so the main thread passes these in. */
+export interface StoreRoots { claude: string[]; codex: string[]; agy: string[] }
+
+export function storeRoots(): StoreRoots {
+  return { claude: projectsRoots(), codex: codexRoots(), agy: agyRoots() };
+}
+
+export function transcripts(root?: string, roots: StoreRoots = storeRoots()): Found[] {
   if (root) {
     const paths: string[] = [];
     walk(root, paths);
     return paths.map((path) => [path, "claude"] as Found);
   }
   const found: Found[] = [];
-  for (const base of projectsRoots()) {
+  for (const base of roots.claude) {
     const paths: string[] = [];
     walk(base, paths);
     found.push(...paths.map((path) => [path, "claude"] as Found));
   }
-  for (const base of codexRoots()) {
+  for (const base of roots.codex) {
     const paths: string[] = [];
     walk(base, paths);
     found.push(...paths
       .filter((path) => basename(path).startsWith("rollout-"))
       .map((path) => [path, "codex"] as Found));
   }
+  for (const base of roots.agy) {
+    found.push(...agyDbs(join(base, "conversations")).map((path) => [path, "agy"] as Found));
+  }
   return found;
 }
 
 export function conversationCounts(): Record<string, number> {
-  const tally: Record<string, number> = { claude: 0, codex: 0, last: 0 };
+  const tally: Record<string, number> = { claude: 0, codex: 0, agy: 0, last: 0 };
   for (const [path, source] of transcripts()) {
     tally[source] = (tally[source] ?? 0) + 1;
     try {
-      tally["last"] = Math.max(tally["last"]!, statSync(path).mtimeMs / 1000);
+      tally["last"] = Math.max(tally["last"]!, fileTime(path, source));
     } catch { /* skip unreadable file */ }
   }
   return tally;
@@ -144,8 +156,15 @@ export function relativeTime(stamp?: number, now?: number): string {
   return `${count} month${count === 1 ? "" : "s"} ago`;
 }
 
-/** Codex rollouts open with a session_meta line; Claude transcripts do not. */
+/** Last change of a transcript, in seconds. An agy chat also changes in its write-ahead log. */
+function fileTime(path: string, source: Source): number {
+  return (source === "agy" ? agyStamp(path).mtime : statSync(path).mtimeMs) / 1000;
+}
+
+/** Codex rollouts open with a session_meta line; Claude transcripts do not.
+ *  An agy chat is a .db file. */
 export function detectSource(path: string): Source {
+  if (path.endsWith(".db")) return "agy";
   try {
     const head = readFileSync(path, "utf8").slice(0, 400);
     return head.includes('"session_meta"') ? "codex" : "claude";
@@ -245,14 +264,20 @@ type Header = [cwd: string, branch: string, summary: string, sid: string];
 
 /** Header from the first real user turn, or null. */
 export function header(path: string, source?: Source): Header | null {
-  if ((source ?? detectSource(path)) === "codex") return codexHeader(path);
+  const kind = source ?? detectSource(path);
+  if (kind === "codex") return codexHeader(path);
+  if (kind === "agy") return agyHeader(path, readChat(path));
   let cwd: string | null = null;
   let branch = "-";
   for (const entry of eachEntry(path)) {
     if (entry["type"] !== "user" || !entry["cwd"]) continue;
     cwd = entry["cwd"];
     branch = entry["gitBranch"] || "-";
-    const body = plainText(entry["message"]?.content).trim();
+    let body = plainText(entry["message"]?.content).trim();
+    // A ! command: the command is the title; its output is not a prompt.
+    if (body.startsWith("<bash-stdout>")) continue;
+    const shell = /^<bash-input>([\s\S]*?)<\/bash-input>/.exec(body);
+    if (shell) body = "! " + shell[1]!.trim();
     if (cwd && body && !startsWithSkipped(body)) {
       return [cwd, branch, sanitizeTerminalText(body.split(/\s+/).join(" ")), stem(path)];
     }
@@ -262,6 +287,23 @@ export function header(path: string, source?: Source): Header | null {
 
 function stem(path: string): string {
   return basename(path).replace(/\.jsonl$/, "");
+}
+
+function agyHeader(path: string, chat: { steps: AgyStep[]; cwd: string }): Header | null {
+  const prompt = chat.steps.find((s) => s.user?.text)?.user!.text,
+    id = basename(path).replace(/\.db$/, "");
+  if (prompt) return [chat.cwd, "-", sanitizeTerminalText(prompt.split(/\s+/).join(" ")), id];
+  return chat.cwd ? [chat.cwd, "-", "(no prompt text)", id] : null;
+}
+
+/** What the human typed, what the agent replied, and the shell commands it ran. */
+function agyText(steps: AgyStep[]): string {
+  const parts: string[] = [];
+  for (const s of steps) {
+    const t = s.user?.text ?? s.agent ?? s.tool?.command.trim();
+    if (t) parts.push(t);
+  }
+  return parts.join("\n");
 }
 
 function codexHeader(path: string): Header | null {
@@ -289,35 +331,61 @@ export function stripReminders(text: string): string {
   return text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, " ");
 }
 
-/** Text of the real conversation only - what the human typed and what the agent
- *  replied. Tool output, reasoning, and every injected block (skill catalogs,
- *  system reminders, session boilerplate) are left out, so a search for
- *  "elastic" finds sessions that actually discuss it, not ones that merely carry
- *  the aws-containers skill blurb. Original case; callers lowercase to match. */
-function searchText(path: string, source: Source): string {
-  const parts: string[] = [];
+/** Text of one entry if it is part of the real conversation - what the human typed
+ *  and what the agent replied. Tool output, reasoning, and every injected block
+ *  (skill catalogs, system reminders, session boilerplate) are left out, so a
+ *  search for "elastic" finds sessions that actually discuss it, not ones that
+ *  merely carry the aws-containers skill blurb. Original case; callers lowercase
+ *  to match. */
+function messageText(entry: Record<string, any>, source: Source): string | null {
   if (source === "codex") {
-    for (const entry of eachEntry(path)) {
-      const p = entry["payload"] ?? {};
-      if (entry["type"] !== "response_item" || p.type !== "message") continue;
-      if (p.role !== "user" && p.role !== "assistant") continue;
-      const t = codexText(p).trim();
-      if (t && !(p.role === "user" && startsWithCodexSkipped(t))) parts.push(t);
-    }
-  } else {
-    for (const entry of eachEntry(path)) {
-      const role = entry["type"];
-      if (role !== "user" && role !== "assistant") continue;
-      let t = plainText(entry["message"]?.content).trim();
-      if (!t) continue;
-      if (role === "user") {
-        t = stripReminders(t).trim();
-        if (!t || startsWithSkipped(t)) continue;
-      }
-      parts.push(t);
-    }
+    const p = entry["payload"] ?? {};
+    if (entry["type"] !== "response_item" || p.type !== "message") return null;
+    if (p.role !== "user" && p.role !== "assistant") return null;
+    const t = codexText(p).trim();
+    return t && !(p.role === "user" && startsWithCodexSkipped(t)) ? t : null;
   }
-  return parts.join("\n");
+  const role = entry["type"];
+  if (role !== "user" && role !== "assistant") return null;
+  let t = plainText(entry["message"]?.content).trim();
+  if (!t) return null;
+  if (role === "user") {
+    t = stripReminders(t).trim();
+    if (!t || startsWithSkipped(t)) return null;
+  }
+  return t;
+}
+
+/** Lines of a file from byte `from` up to byte `size`, read in 1 MB pieces.
+ *  `mark.end` is the byte after the last line that ended with a newline. A final
+ *  line without a newline is yielded with complete=false. */
+function* entriesFrom(path: string, from: number, size: number, mark: { end: number }):
+    Generator<{ entry: Record<string, any>; complete: boolean }> {
+  const fd = openSync(path, "r"), buffer = Buffer.alloc(1 << 20);
+  let pieces: Buffer[] = [], at = from;
+  mark.end = from;
+  try {
+    while (at < size) {
+      const n = readSync(fd, buffer, 0, Math.min(buffer.length, size - at), at);
+      if (n <= 0) break;
+      let start = 0;
+      for (let end; (end = buffer.indexOf(10, start)) !== -1 && end < n; start = end + 1) {
+        pieces.push(Buffer.from(buffer.subarray(start, end)));
+        const entry = parseEntry(Buffer.concat(pieces).toString("utf8"));
+        pieces = [];
+        mark.end = at + end + 1;
+        if (entry) yield { entry, complete: true };
+      }
+      if (start < n) pieces.push(Buffer.from(buffer.subarray(start, n)));
+      at += n;
+    }
+    if (pieces.length) {
+      const entry = parseEntry(Buffer.concat(pieces).toString("utf8"));
+      if (entry) yield { entry, complete: false };
+    }
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** The line the query sits on, whitespace-collapsed and windowed to ~140 chars
@@ -338,14 +406,69 @@ function matchSnippet(text: string, needle: string): string | null {
 }
 
 // Message text is about 1% of a transcript, so the daemon keeps it, and the
-// header, and reads a file again only when its size or time changes.
-type Cached = { size: number; mtime: number; text: string; head?: Header | null };
+// header. A file that only grew (same inode, same start) is read from the last
+// complete line; any other change reads the whole file again.
+type Cached = {
+  size: number; mtime: number; ino: number;
+  /** Text of the lines up to `offset`, which ends after a newline. */
+  committed: string; offset: number;
+  /** Text of a last line that has no newline yet but is already valid JSON. */
+  tail: string;
+  /** First bytes of the file, to notice a file rewritten in place. */
+  fingerprint: string;
+  text: string;
+  head?: Header | null;
+};
 const searchCache = new Map<string, Cached>();
-function cached(path: string, source: Source): Cached {
-  const { size, mtimeMs } = statSync(path),
+const FINGERPRINT_BYTES = 256;
+
+function fingerprintOf(path: string, size: number): string {
+  const fd = openSync(path, "r"), buffer = Buffer.alloc(Math.min(FINGERPRINT_BYTES, size));
+  try {
+    readSync(fd, buffer, 0, buffer.length, 0);
+  } finally {
+    closeSync(fd);
+  }
+  return buffer.toString("latin1");
+}
+
+/** A chat is a database, so any change reads all of it again. */
+function cachedAgy(path: string): Cached {
+  const { size, mtime, ino } = agyStamp(path),
     hit = searchCache.get(path);
-  if (hit && hit.size === size && hit.mtime === mtimeMs) return hit;
-  const entry = { size, mtime: mtimeMs, text: searchText(path, source) };
+  if (hit && hit.size === size && hit.mtime === mtime && hit.ino === ino) return hit;
+  const chat = readChat(path), text = agyText(chat.steps);
+  const entry: Cached = {
+    size, mtime, ino, committed: text, offset: 0, tail: "", fingerprint: "", text,
+    head: agyHeader(path, chat),
+  };
+  searchCache.set(path, entry);
+  return entry;
+}
+
+function cached(path: string, source: Source): Cached {
+  if (source === "agy") return cachedAgy(path);
+  const { size, mtimeMs, ino } = statSync(path),
+    hit = searchCache.get(path);
+  if (hit && hit.size === size && hit.mtime === mtimeMs && hit.ino === ino) return hit;
+  const fingerprint = fingerprintOf(path, size),
+    grew = !!hit && hit.ino === ino && size > hit.size && hit.fingerprint === fingerprint;
+  const mark = { end: 0 }, parts: string[] = [];
+  let tail = "";
+  for (const { entry, complete } of entriesFrom(path, grew ? hit!.offset : 0, size, mark)) {
+    const t = messageText(entry, source);
+    if (!t) continue;
+    if (complete) parts.push(t); else tail = t;
+  }
+  const base = grew ? hit!.committed : "",
+    committed = parts.length ? (base ? base + "\n" : "") + parts.join("\n") : base,
+    // The old header stays right unless it was still waiting for a real user turn.
+    keepHead = grew && hit!.head && hit!.head[2] !== "(no prompt text)",
+    entry: Cached = {
+      size, mtime: mtimeMs, ino, committed, offset: mark.end, tail, fingerprint,
+      text: tail ? (committed ? committed + "\n" + tail : tail) : committed,
+      head: keepHead ? hit!.head : undefined,
+    };
   searchCache.set(path, entry);
   return entry;
 }
@@ -356,9 +479,9 @@ function cachedHeader(path: string, source: Source) {
   return entry.head;
 }
 
-/** Fills the search cache a file at a time, so the daemon keeps answering. */
-export async function warmSearch(): Promise<void> {
-  for (const [path, source] of transcripts()) {
+/** Fills the search cache a file at a time, so the caller keeps answering. */
+export async function warmSearch(roots?: StoreRoots): Promise<void> {
+  for (const [path, source] of transcripts(undefined, roots)) {
     try {
       cachedHeader(path, source);
     } catch {
@@ -368,10 +491,10 @@ export async function warmSearch(): Promise<void> {
   }
 }
 
-export function searchLocalTranscripts(query = "", root?: string): Session[] {
+export function searchLocalTranscripts(query = "", root?: string, roots?: StoreRoots): Session[] {
   const started = Date.now();
   const needle = query.toLowerCase();
-  const candidates = transcripts(root);
+  const candidates = transcripts(root, roots);
   if (!root) {
     const live = new Set(candidates.map(([path]) => path));
     for (const path of searchCache.keys()) if (!live.has(path)) searchCache.delete(path);
@@ -397,7 +520,7 @@ export function searchLocalTranscripts(query = "", root?: string): Session[] {
       }
       found.push({
         path, cwd: head[0], branch: head[1], summary: summary ?? head[2],
-        mtime: statSync(path).mtimeMs / 1000, host: null, source, sid: head[3],
+        mtime: fileTime(path, source), host: null, source, sid: head[3],
       });
     } catch {
       /* unreadable file, skip */
@@ -472,9 +595,9 @@ function wrap(text: string, width: number): string[] {
 
 export function renderTranscript(path: string, width = 100, showAll = false, asciiOnly = false,
                        source?: Source): Line[] {
-  if ((source ?? detectSource(path)) === "codex") {
-    return renderCodex(path, width, showAll, asciiOnly);
-  }
+  const kind = source ?? detectSource(path);
+  if (kind === "codex") return renderCodex(path, width, showAll, asciiOnly);
+  if (kind === "agy") return renderAgy(path, width, showAll, asciiOnly);
   const [bar, gear, arrow] = asciiOnly ? ["-", "*", "->"] : ["─", "⚙", "⤷"];
   const cols = Math.max(Math.trunc(width), 30);
   const out: Line[] = [];
@@ -592,6 +715,53 @@ function renderCodex(path: string, width: number, showAll: boolean,
       out.push(["tool", line.slice(0, cols - 1)]);
     } else if (showAll && kind === "response_item") {
       out.push(["meta", "   · " + String(payload.type)]);
+    }
+  }
+
+  return out.length ? out : [["meta", "(nothing to show)"]];
+}
+
+function clock(ms: number): string {
+  if (!ms) return "";
+  const moment = new Date(ms);
+  return String(moment.getHours()).padStart(2, "0") + ":" + String(moment.getMinutes()).padStart(2, "0");
+}
+
+/** Antigravity chats: the user's turns, the agent's replies and its tool calls. */
+function renderAgy(path: string, width: number, showAll: boolean, asciiOnly: boolean): Line[] {
+  const [bar, gear] = asciiOnly ? ["-", "*"] : ["─", "⚙"];
+  const cols = Math.max(Math.trunc(width), 30);
+  const out: Line[] = [];
+
+  const speaker = (label: string, stamp: string, style: Style) => {
+    const tail = stamp ? "  " + stamp : "";
+    const fill = Math.max(cols - label.length - tail.length - 5, 3);
+    if (out.length) out.push(["meta", ""]);
+    out.push([style, bar!.repeat(2) + " " + label + " " + bar!.repeat(fill) + tail]);
+  };
+
+  const body = (text: string) => {
+    for (const para of sanitizeTerminalText(text).split("\n")) {
+      if (!para.trim()) {
+        out.push(["text", ""]);
+        continue;
+      }
+      for (const line of wrap(para, cols - 4)) out.push(["text", "   " + line]);
+    }
+  };
+
+  for (const step of readChat(path).steps) {
+    if (step.user) {
+      speaker("You", clock(step.time), "user");
+      body(step.user.text);
+    } else if (step.agent) {
+      speaker("Antigravity", clock(step.time), "assistant");
+      body(step.agent);
+    } else if (step.tool) {
+      const line = `   ${gear} ${sanitizeTerminalText(step.tool.name)}  ${sanitizeTerminalText(step.tool.summary)}`;
+      out.push(["tool", line.slice(0, cols - 1)]);
+    } else if (showAll) {
+      out.push(["meta", "   · step " + step.type]);
     }
   }
 

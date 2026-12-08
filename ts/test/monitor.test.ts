@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Monitor } from "../src/monitor.ts";
+import { recordSignal } from "../src/collector.ts";
 import { stripPasteTags } from "../src/conversation.ts";
 
 const stamp = "2026-10-27T10:00:00Z";
@@ -526,6 +527,62 @@ test("after start, watched folders are read without a full walk; clients hear on
     await until(() => monitor.snapshot().sessions.length === 0);
   } finally {
     monitor.stop();
+    rmSync(f.home, { recursive: true, force: true });
+  }
+});
+
+test("a question menu shows as choices only while it waits in a tmux pane", async () => {
+  const f = fixture();
+  try {
+    const ask = {
+      hook_event_name: "PreToolUse",
+      tool_name: "AskUserQuestion",
+      tool_input: { questions: [{ question: "Which color?", header: "Color", options: [{ label: "Red" }] }] },
+    };
+    mkdirSync(join(f.home, "sessions"));
+    // s1 waits in tmux; s2 waits outside tmux; s3 is in tmux but its menu was answered.
+    for (const [id, status, tmux] of [["s1", "waiting", "W:@0.%9"], ["s2", "waiting", ""], ["s3", "idle", "W:@0.%8"]]) {
+      writeFileSync(join(f.roots[0]!.path, id + ".jsonl"), JSON.stringify({ ...claude("m" + id, 2), sessionId: id }) + "\n");
+      writeFileSync(join(f.home, "sessions", id + ".json"), JSON.stringify({ pid: process.pid, sessionId: id, status, tmux }));
+      recordSignal("claude", { ...ask, session_id: id }, f.options.dataDir);
+    }
+    const monitor = new Monitor(f.options);
+    await monitor.refresh();
+    const s = (id: string) => monitor.snapshot().sessions.find((s) => s.id === id)!;
+    assert.equal(s("s1").choices?.questions[0]!.question, "Which color?");
+    assert.equal(s("s2").choices, undefined);
+    assert.equal(s("s3").choices, undefined);
+  } finally {
+    rmSync(f.home, { recursive: true, force: true });
+  }
+});
+test("Codex review threads with a top-level parent_thread_id nest under their chat", async () => {
+  const f = fixture();
+  try {
+    const write = (name: string, meta: object) =>
+      writeFileSync(
+        join(f.roots[2]!.path, name),
+        JSON.stringify({ type: "session_meta", payload: { cwd: "/project", ...meta } }) + "\n",
+      );
+    write("rollout-main.jsonl", { id: "main", originator: "codex-tui" });
+    write("rollout-review.jsonl", {
+      id: "review",
+      parent_thread_id: "main",
+      source: { subagent: { other: "guardian" } },
+      thread_source: "guardian_review",
+    });
+    write("rollout-spawn.jsonl", {
+      id: "spawn",
+      source: { subagent: { thread_spawn: { parent_thread_id: "main" } } },
+    });
+    const monitor = new Monitor(f.options);
+    await monitor.refresh();
+    const parent = (id: string) =>
+      monitor.snapshot().sessions.find((s) => s.id === id)?.parent;
+    assert.equal(parent("main"), null);
+    assert.equal(parent("review"), "main");
+    assert.equal(parent("spawn"), "main");
+  } finally {
     rmSync(f.home, { recursive: true, force: true });
   }
 });

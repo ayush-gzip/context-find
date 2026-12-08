@@ -2,7 +2,7 @@
  *  a hash, so a copy of it cannot be used to sign in. */
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { monitorDir } from "./monitor.ts";
 
@@ -32,11 +32,24 @@ export class Devices {
 
   constructor(private file = join(monitorDir(), "devices.json")) {}
 
-  /** Read on every call: the file is small, and a revoke takes effect at once. */
+  private cache?: { key: string; store: Store };
+  /** Read again whenever the file changes, so a removal made anywhere takes
+   *  effect at once; otherwise a stat is all a token check costs. */
   private load(): Store {
+    let key: string;
+    try {
+      const st = statSync(this.file);
+      key = `${st.mtimeMs}:${st.size}:${st.ino}`;
+    } catch {
+      return { devices: [] };
+    }
+    // A copy: callers change what they get before they save it.
+    if (this.cache?.key === key) return structuredClone(this.cache.store);
     try {
       const s = JSON.parse(readFileSync(this.file, "utf8"));
-      return { host: s.host, devices: Array.isArray(s.devices) ? s.devices : [] };
+      const store = { host: s.host, devices: Array.isArray(s.devices) ? s.devices : [] };
+      this.cache = { key, store: structuredClone(store) };
+      return store;
     } catch {
       return { devices: [] };
     }
@@ -44,6 +57,7 @@ export class Devices {
   private save(s: Store) {
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
     writeFileSync(this.file, JSON.stringify(s, null, 2), { mode: 0o600 });
+    this.cache = undefined;
   }
 
   host() {

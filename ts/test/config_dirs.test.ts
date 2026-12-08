@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -75,6 +75,50 @@ test("--extra-dir without a projects folder warns and the command still runs", (
     assert.equal(out.status, 0, out.stderr);
     assert.ok(out.stderr.includes(`! --extra-dir ${missing}: no projects folder, skipped`), out.stderr);
     assert.ok(out.stdout.includes("this machine"), out.stdout);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("P6: --extra-dir is saved for later daemon starts; launchd gets the store settings", async () => {
+  const { home } = twoStores();
+  const other = join(home, "other-store");
+  mkdirSync(join(other, "projects", "-w-other"), { recursive: true });
+  writeFileSync(join(other, "projects", "-w-other", "other-sid.jsonl"),
+    JSON.stringify({ type: "user", cwd: "/w/other", gitBranch: "main", message: { content: "zebra-marker session" } }) + "\n");
+  const data = join(home, "data");
+  const { saveExtraDirs, savedExtraDirs, launchdEnv } = await import("../src/service.ts");
+  try {
+    withEnv({ HOME: home, CFIND_DATA_DIR: data }, () => {
+      assert.deepEqual(savedExtraDirs(), []);
+      // A folder that does not exist is not saved.
+      assert.deepEqual(saveExtraDirs([other, join(home, "missing")]), [other]);
+      assert.deepEqual(savedExtraDirs(), [other]);
+      assert.equal(statSync(join(data, "config.json")).mode & 0o777, 0o600);
+    });
+    const env = launchdEnv({ PATH: "/bin", CLAUDE_CONFIG_DIR: "/c", CFIND_DATA_DIR: "/d", CODEX_HOME: "/x", SECRET: "s" });
+    assert.deepEqual(env, { PATH: "/bin", CODEX_HOME: "/x", CLAUDE_CONFIG_DIR: "/c", CFIND_DATA_DIR: "/d" });
+
+    // A daemon started without --extra-dir (as launchd does) still reads the saved store.
+    const port = 40000 + Math.floor(Math.random() * 20000);
+    const child = spawn(process.execPath, ["dist/cli.js", "service", "run", "--port", String(port)], {
+      env: { ...process.env, HOME: home, USERPROFILE: home, CFIND_DATA_DIR: data, CODEX_HOME: join(home, "no-codex"), CLAUDE_CONFIG_DIR: "" },
+      stdio: "ignore",
+    });
+    try {
+      let token = "";
+      for (let i = 0; i < 100 && !token; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        try {
+          token = JSON.parse(readFileSync(join(data, "service.json"), "utf8")).token;
+        } catch {}
+      }
+      assert.ok(token, "the daemon started");
+      const rows = await (await fetch(`http://127.0.0.1:${port}/api/search?q=zebra-marker&t=${token}`)).json();
+      assert.deepEqual(rows.sessions.map((s: any) => s.cwd), ["/w/other"]);
+    } finally {
+      child.kill();
+    }
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

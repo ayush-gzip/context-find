@@ -117,7 +117,7 @@ test(
       prior = process.env.CFIND_TMUX_BIN,
       log = join(dir, "keys.txt");
     // A scratch tmux server: the test never touches the default one.
-    writeFileSync(join(dir, "tmux"), `#!/bin/sh\nexec tmux -L ${socket} "$@"\n`, {
+    writeFileSync(join(dir, "tmux"), `#!/bin/sh\nexec tmux -L ${socket} -f /dev/null "$@"\n`, {
       mode: 0o700,
     });
     // Writes each byte the pane gets, in hex.
@@ -138,13 +138,13 @@ test(
         updatedAt: Date.now(),
       };
       await new Promise((ok) => setTimeout(ok, 500));
-      sendKey(r, "send-now");
+      await sendKey(r, "send-now");
       await until(() => existsSync(log) && readFileSync(log, "utf8").includes("13"));
       await stopPane(r);
       await until(() => readFileSync(log, "utf8").includes("7f"));
       // Ctrl+X Ctrl+S, then Esc, Ctrl+U, Backspace.
       assert.equal(readFileSync(log, "utf8").replace(/\s+/g, ""), "18131b157f");
-      assert.throws(() => sendKey(r, "C-c"), /Unknown key/);
+      await assert.rejects(sendKey(r, "C-c"), /Unknown key/);
     } finally {
       spawnSync("tmux", ["-L", socket, "kill-server"]);
       // tmux leaves the socket file behind when its server is killed.
