@@ -49,8 +49,8 @@ test("to do view: badge, order, tick to done, answer, no console or CSP errors",
     // Badge counts open questions across projects.
     await page.waitForFunction(() => document.querySelector("#todo-count") && !(document.querySelector("#todo-count") as any).hidden);
     assert.equal(await page.textContent("#todo-count"), "2");
-    // Overview card lists them.
-    assert.equal(await page.locator(".todo-card-row").count(), 2);
+    // Overview card lists them. It is drawn after the badge.
+    await page.waitForFunction(() => document.querySelectorAll(".todo-card-row").length === 2);
 
     await page.click('nav [data-page="todos"]');
     await page.waitForSelector(".todo-project");

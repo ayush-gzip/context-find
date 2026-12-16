@@ -133,8 +133,12 @@ test("reader: messages, tools with output, images, ask card, title and links", (
   resetLinks();
   const { dir, cwd, notes } = scratch();
   try {
-    const store = makeStore([sampleChat(cwd, notes)], "antigravity-cli", join(dir, "g")),
+    const store = makeStore([sampleChat(cwd, notes)], "antigravity-cli", join(dir, "g"));
+    let view!: ReturnType<typeof readConversation>;
+    // Links point only into the home folder or the macOS temp folders, and CI runs on Linux.
+    withEnv({ HOME: dir }, () => {
       view = readConversation(join(store.conversations, "11111111-aaaa-4bbb-8ccc-000000000001.db"));
+    });
     const rows = view.messages;
     assert.equal(rows[0]!.role, "user");
     assert.equal(rows[0]!.text, "deploy the  staging stack to eu west 1");
