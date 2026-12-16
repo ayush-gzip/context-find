@@ -111,6 +111,8 @@ export interface LiveRecord {
   updatedAt: number;
   /** "interactive" for a Claude terminal. */
   kind?: string;
+  /** "sdk-cli" for `claude -p`, which can also have the kind "interactive". */
+  entrypoint?: string;
 }
 interface Copies {
   tokens: Tokens;
@@ -883,6 +885,7 @@ export class Monitor {
             status: String(r.status ?? ""),
             updatedAt: count(r.updatedAt),
             kind: typeof r.kind === "string" ? r.kind : undefined,
+            entrypoint: typeof r.entrypoint === "string" ? r.entrypoint : undefined,
           });
         } catch {}
       }

@@ -283,7 +283,8 @@ export class Sleeper {
       .filter(
         (r) =>
           ["claude", "agy"].includes(byKey.get(key(r.profile, r.sessionId))?.source ?? "") &&
-          (!r.kind || r.kind === "interactive"),
+          (!r.kind || r.kind === "interactive") &&
+          r.entrypoint !== "sdk-cli",
       );
   }
 

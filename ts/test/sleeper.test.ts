@@ -22,6 +22,12 @@ test("draftOf reads Claude's input box, and nothing when no box is on screen", (
   // A menu instead of the box, and a quoted line in a reply, are not a box.
   assert.equal(draftOf("Do you want to proceed?\n❯ 1. Yes\n  2. No"), undefined);
   assert.equal(draftOf("> quoted text in a reply"), undefined);
+  // Claude 2.1.328+ suggests the next message, dim, in an empty box. Not a draft.
+  assert.equal(draftOf(`${rule}\n\x1b[39m❯\u00a0\x1b[2mlet's do #12 next\x1b[0m\n${rule}`), "");
+  assert.equal(draftOf(`${rule}\n\x1b[39m❯\u00a0\x1b[2ma suggestion\n  on two lines\x1b[0m\n${rule}`), "");
+  // Typed text stays a draft, also in colour or with a dim completion after it.
+  assert.equal(draftOf(`\x1b[2m${rule}\x1b[0m\n\x1b[39m❯\u00a0\x1b[36m/review\x1b[0m this\n${rule}`), "/review this");
+  assert.equal(draftOf(`${rule}\n❯\u00a0fix th\x1b[2me bug\x1b[0m\n${rule}`), "fix the bug");
 });
 
 test("transcriptFacts finds mode, model and pending timers", () => {
@@ -206,6 +212,21 @@ test("idle chats beyond the 5 most recent sleep; busy, waiting and shell chats d
     assert.deepEqual(s.view().chats.map((c) => c.sid), [w.id(0)]);
     const saved = JSON.parse(readFileSync(w.file, "utf8"));
     assert.equal(saved.rows.find((r: any) => r.sid === w.id(0)).state, "asleep");
+  } finally {
+    w.close();
+  }
+});
+
+test("cfind's own print-mode agents are not terminal chats, though Claude records them as interactive", async () => {
+  const w = world(7);
+  try {
+    // The oldest: without the check it would get SIGTERM and show as failed.
+    Object.assign(w.live[0]!, { tmux: "", entrypoint: "sdk-cli" });
+    const s = new Sleeper(w.deps, w.file);
+    await s.tick();
+    // 6 terminal chats: 1-6. The 5 most recent stay; 1 sleeps.
+    assert.deepEqual(w.ended, [w.id(1)]);
+    assert.equal(s.row("p", w.id(0)), undefined);
   } finally {
     w.close();
   }
@@ -490,12 +511,12 @@ function scratchTmux() {
   writeFileSync(
     fake,
     `#!/usr/bin/env node
-const fs=require('fs'),dir=${JSON.stringify(dir)},ignore=process.env.FAKE_IGNORE||'';
+const fs=require('fs'),dir=${JSON.stringify(dir)},ignore=process.env.FAKE_IGNORE||'',hint=process.env.FAKE_HINT?'\\x1b[2m'+process.env.FAKE_HINT+'\\x1b[0m':'';
 fs.writeFileSync(dir+'/pid',String(process.pid));
 fs.appendFileSync(dir+'/argv',JSON.stringify(process.argv.slice(2))+'\\n');
 if(ignore==='all')process.on('SIGTERM',()=>{});
 let line='';
-const draw=()=>process.stdout.write('\\x1b[2J\\x1b[HClaude\\n'+'─'.repeat(30)+'\\n❯ '+line+'\\n'+'─'.repeat(30)+'\\n  ? for shortcuts\\n');
+const draw=()=>process.stdout.write('\\x1b[2J\\x1b[HClaude\\n'+'─'.repeat(30)+'\\n❯ '+(line||hint)+'\\n'+'─'.repeat(30)+'\\n  ? for shortcuts\\n');
 draw();
 process.stdin.setRawMode(true);
 process.stdin.on('data',d=>{for(const c of d.toString()){if(c==='\\r'){if(line==='/exit'&&!ignore)process.exit(0);line='';}else if(c==='\\x15')line='';else if(c==='\\x7f')line=line.slice(0,-1);else if(c>=' ')line+=c;}draw();});
@@ -583,6 +604,22 @@ test(
       assert.equal(await typeInShell(t.pane, t.shellPid, start, words), false);
       // A different shell process (pane restarted) is not typed into.
       assert.equal(await typeInShell(t.pane, t.shellPid, "Mon Jan  1 00:00:00 2001", words), false);
+    } finally {
+      t.close();
+    }
+  },
+);
+
+test(
+  "on a real tmux pane: a chat that shows a suggested message closes",
+  { skip: !hasTmux && "tmux is not installed" },
+  async () => {
+    const t = scratchTmux();
+    try {
+      const r = await t.startClaude("FAKE_HINT=suggestion");
+      await t.wait(() => t.tmux("capture-pane", "-p", "-t", t.pane).includes("❯ suggestion"), "suggestion drawn");
+      await endChat(r);
+      assert.equal(t.alive(r.pid), false);
     } finally {
       t.close();
     }

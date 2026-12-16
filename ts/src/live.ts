@@ -358,10 +358,17 @@ async function gone(pid: number, ms: number) {
 }
 
 const RULE = /^[─╭╰]{3}/;
-/** The text in Claude's input box, from the bottom of its screen. Undefined
+/** A message that Claude suggests in an empty box: dim from its first letter.
+ *  Only a plain dim code counts, because 38;5;2 is a colour. */
+const SUGGESTED = /([❯>](?:\x1b\[[\d;]*m|[ \u00a0])*)\x1b\[(?:0;)?2m[^\x1b]*/g;
+/** The text in Claude's input box, from the bottom of its screen, captured with
+ *  its styles so that a suggested message is not taken for a draft. Undefined
  *  when no input box is on screen, for example while a menu is open. */
 export function draftOf(screen: string) {
-  const lines = screen.split("\n").map((l) => l.replace(/^│ ?/, "").replace(/\s*│$/, ""));
+  const lines = screen
+    .replace(SUGGESTED, "$1")
+    .replace(/\x1b\[[\d;]*m/g, "")
+    .split("\n").map((l) => l.replace(/^│ ?/, "").replace(/\s*│$/, ""));
   for (let i = lines.length - 1; i > 0; i--) {
     // Claude draws a no-break space after the prompt sign.
     const prompt = RULE.test(lines[i - 1]!) && /^[❯>](?:[ \u00a0]|$)(.*)$/.exec(lines[i]!);
@@ -388,7 +395,7 @@ export async function endChat(r: LiveRecord, exitMs = 10000) {
     return;
   }
   const tmux = await checkPane(r),
-    draft = draftOf(await run(tmux, ["capture-pane", "-p", "-t", r.tmux]));
+    draft = draftOf(await run(tmux, ["capture-pane", "-e", "-p", "-t", r.tmux]));
   if (draft === undefined) throw new Error("Claude's input box is not on screen");
   if (draft) throw new Error("Text waits in the input box");
   await run(tmux, ["send-keys", "-t", r.tmux, "-l", "/exit"]);

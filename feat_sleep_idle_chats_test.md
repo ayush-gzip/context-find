@@ -240,3 +240,36 @@ Live cleanup on 2026-11-19: ended the 2 extra copies (pid 53722 in Work-4:1.2, p
 * **Run:** `cd ts && npm run build && node --loader ./test/typescript-loader.mjs --test --test-reporter=tap test/sleeper.test.ts test/agy_tmux.test.ts test/sleep_api.test.ts test/open_terminal.test.ts test/zoom.test.ts test/outbox.test.ts test/send_now.test.ts test/tmux_resume.test.ts test/agy_acp.test.ts`. Result: 43 pass.
 * **Leak check after every tmux test run:** `pgrep -fl '^tmux -[LS]'` shows no scratch server, and `pgrep -fl 'claude --resume' | wc -l` does not change.
 * **Rule for new tests:** a new scratch tmux server must use `-f /dev/null`.
+
+## 2026-12-16: sleep turned on, and two bugs that blocked it
+
+* **Request:** too many Claude processes: 45 chats, 115 `uv`, 115 `python` and 45 Playwright helpers, swap 19.4 of 20 GB.
+* **Cause:** sleep was built on 2026-11-10 and left off (`"on": false` in `sessions.json`). Nobody turned it on. The daemon saw every chat and closed none.
+* **Also found:** the two scratch tmux servers from the 2026-12-03 section still ran, with 6 chat copies. Both are stopped now.
+
+### Bugs found by the dry run, before the switch was turned on
+
+1. **cfind's own agents looked like terminal chats.** Claude records `claude -p --input-format stream-json` with `kind: "interactive"`. The sleeper would send SIGTERM to the agent's child, and the agent would show as failed. `LiveRecord.entrypoint` is new, and `terminalLive` leaves out `sdk-cli`. Agents still sleep through `sleepAgent`.
+2. **A suggested message looked like a draft.** Claude draws a suggestion (or `Try "..."`) dim in an empty box. `draftOf` read it as text, so the chat never slept (4 of 29 chats). `endChat` now captures with `-e`, and `draftOf` drops text that is dim from its first letter. Only `ESC[2m` and `ESC[0;2m` count, because `38;5;2` is a colour.
+
+Also fixed: `dashboard_todos.test.ts` counted the overview rows before they were drawn. It failed about half the time, also on f4c2d7a. It now waits for the rows.
+
+| Case | Expected | Actual |
+|---|---|---|
+| `sleeper.test.ts`: an `sdk-cli` record is the oldest of 7 | not closed, no row; the next oldest sleeps | pass |
+| `draftOf`: dim suggestion, on one and two lines | empty | pass |
+| `draftOf`: coloured draft, draft with a dim completion | still a draft | pass |
+| Real tmux, fake Claude that shows a suggestion | `/exit` closes it | pass |
+| Real Claude 2.1.348, 30 lines pasted in the box | `[Pasted text #1 +29 lines]` is a draft | pass |
+| `npm test` | 246 pass | pass |
+
+### Live check
+
+* Dry run, then `sleep-setting` on: 27 chats slept in 50 s with no failure. 9 stayed awake. Two of those have a background shell.
+* Swap used: 20.9 GB before, 10.2 GB after. Helpers: 115 to 28 `uv`.
+* Wake worked in the old pane, in a new window of the old tmux session, and with the old tmux session gone (it started in another live session).
+* A chat that cfind started has no shell in its pane, so its tmux window closes when it sleeps. Wake opens a new window.
+
+### Dry run
+
+The script builds `Sleeper` with the real `Monitor`, `paneSpots` and `draftOf`, a copy of `sessions.json` with `on: true`, an `end` that only records, and `start`, `typeInShell` and `reopen` that throw. Do this before every rule change.
