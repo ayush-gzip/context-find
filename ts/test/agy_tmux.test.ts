@@ -107,7 +107,7 @@ test("an agy chat in tmux: the hook records it, and text, stop, keys and exit wo
     // A draft in the box: Ctrl+D does not exit, so the chat stays and the error says why.
     t.tmux("send-keys", "-t", t.pane, "-l", "draft");
     await assert.rejects(endChat(r, 600), /input box/);
-    assert.equal(execFileSync("ps", ["-p", String(r.pid)], { encoding: "utf8" }).includes("agy"), true);
+    assert.equal(execFileSync("ps", ["-o", "args=", "-p", String(r.pid)], { encoding: "utf8" }).includes("agy"), true);
     t.tmux("send-keys", "-t", t.pane, "C-u");
     await endChat(r, 4000);
     await t.wait(() => {

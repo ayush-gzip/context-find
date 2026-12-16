@@ -3,7 +3,11 @@
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+
+// Node 20 has no node:sqlite, so Antigravity chats and their tests need Node 22.
+const sqlite = await import("node:sqlite").catch(() => undefined);
+export const hasSqlite = !!sqlite;
 
 // --- a tiny protobuf encoder ---------------------------------------------------
 const varint = (n: number): Buffer => {
@@ -99,7 +103,7 @@ CREATE TABLE \`conversation_summaries\` (\`conversation_id\` text,\`title\` text
 
 /** An empty chat file with a writable handle, for tests that add steps later. */
 export function createChatDb(file: string, chat: Chat): DatabaseSync {
-  const db = new DatabaseSync(file);
+  const db = new sqlite!.DatabaseSync(file);
   db.exec(CHAT_SCHEMA);
   db.prepare("INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?)").run(
     Buffer.concat([
@@ -124,7 +128,7 @@ export function makeStore(chats: Chat[], appDataDir = "antigravity-cli", gemini 
   const store = join(gemini, appDataDir);
   mkdirSync(join(store, "conversations"), { recursive: true });
   for (const chat of chats) createChatDb(join(store, "conversations", chat.id + ".db"), chat).close();
-  const summaries = new DatabaseSync(join(store, "conversation_summaries.db"));
+  const summaries = new sqlite!.DatabaseSync(join(store, "conversation_summaries.db"));
   summaries.exec(SUMMARY_SCHEMA);
   const insert = summaries.prepare(
     "INSERT INTO conversation_summaries (conversation_id, title, status, parent_conversation_id, workspace_uris, " +

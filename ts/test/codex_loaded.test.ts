@@ -128,7 +128,7 @@ test("status and close notifications update the board without a poll", async () 
     await until(() => !view(monitor, "a").open);
     event({ method: "thread/status/changed", params: { threadId: "thread-b", status: { type: "notLoaded" } } });
     await until(() => !view(monitor, "b").open);
-    assert.ok(pushed > 0);
+    await until(() => pushed > 0);
   } finally {
     monitor.stop();
     f.restore();

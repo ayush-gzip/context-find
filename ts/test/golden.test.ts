@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 
 import { header, renderTranscript, searchLocalTranscripts } from "../src/store.ts";
 import { relativeTime } from "../src/store.ts";
-import { T0, addSteps, agent, createChatDb, makeStore, sampleChat, system, user } from "./agy_fixture.ts";
+import { T0, addSteps, agent, createChatDb, hasSqlite, makeStore, sampleChat, system, user } from "./agy_fixture.ts";
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const AGENT = join(REPO, "src", "context_find", "store.py");
@@ -200,7 +200,7 @@ function pythonAgy(dir: string, gemini: string, code: string) {
   return JSON.parse(out);
 }
 
-test("agy: discovery, header, search and counts agree with store.py", () => {
+test("agy: discovery, header, search and counts agree with store.py", { skip: !hasSqlite && "needs Node 22" }, () => {
   const { dir, store, live } = agyFixture();
   try {
     const roots = { claude: [], codex: [], agy: [store.store] };
@@ -227,7 +227,7 @@ test("agy: discovery, header, search and counts agree with store.py", () => {
   }
 });
 
-test("agy: render agrees with store.py across widths and flags, with and without a log", () => {
+test("agy: render agrees with store.py across widths and flags, with and without a log", { skip: !hasSqlite && "needs Node 22" }, () => {
   const { dir, store, live } = agyFixture();
   try {
     for (const name of ["11111111-aaaa-4bbb-8ccc-000000000001", "22222222-aaaa-4bbb-8ccc-000000000002",
@@ -253,7 +253,7 @@ test("agy: render agrees with store.py across widths and flags, with and without
   }
 });
 
-test("agy: remote --render takes chats from the store and nothing else in it", () => {
+test("agy: remote --render takes chats from the store and nothing else in it", { skip: !hasSqlite && "needs Node 22" }, () => {
   const { dir, store, live } = agyFixture();
   try {
     const run = (path: string) => spawnSync("python3", [AGENT, "--render", path, "80", "0", "0"], {

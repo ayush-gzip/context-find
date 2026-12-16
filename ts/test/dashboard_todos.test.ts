@@ -73,7 +73,8 @@ test("to do view: badge, order, tick to done, answer, no console or CSP errors",
 
     // Untick reopens.
     await page.locator("details.todo-done summary").click();
-    await page.locator("details.todo-done .todo-check").uncheck();
+    // Not uncheck(): that reads the box again after the click, which removes it.
+    await page.locator("details.todo-done .todo-check").click();
     await page.waitForFunction(() => !document.querySelector("details.todo-done"));
     assert.equal(readList(root).items.find((i) => i.id === goal.id)!.status, "open");
 
