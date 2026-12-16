@@ -10,7 +10,7 @@ const escape = "\x1b]52;c;VEVTVA==\x07";
 
 test("machine rows sanitize names and states", () => {
   assert.deepEqual(machineRow("box" + escape, null, "offline" + escape),
-    ["box", "-", "-", "-", "-", "offline"]);
+    ["box", "-", "-", "-", "-", "-", "offline"]);
 });
 
 test("the CLI no longer searches: a query or a search flag points to the dashboard", () => {

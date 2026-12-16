@@ -14,7 +14,10 @@ import { join } from "node:path";
 import { monitorDir } from "./monitor.ts";
 
 export const MAX_UPLOAD = 10 * 1024 * 1024,
-  MAX_IMAGES = 4;
+  MAX_IMAGES = 4,
+  // Kept images may not use more disk than this, and a burst of uploads is limited.
+  MAX_TOTAL = 200 * 1024 * 1024,
+  MAX_PER_MINUTE = 30;
 // Attached screenshots can hold private text, so they are not kept long.
 const KEEP_MS = 7 * 24 * 3600 * 1000,
   ID = /^[0-9a-f]{32}\.(png|jpg|gif|webp)$/,
@@ -36,11 +39,22 @@ function sniff(b: Buffer) {
   if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP") return "webp";
 }
 
-export function saveUpload(bytes: Buffer) {
+// Save times in the last minute: the user's images, and images tools gave
+// agents. Each has its own limit, so a run of screenshots does not stop the user.
+const recent = { user: [] as number[], agent: [] as number[] };
+
+export function saveUpload(bytes: Buffer, from: keyof typeof recent = "user") {
   const ext = sniff(bytes);
   if (!ext) return undefined;
+  const now = Date.now(),
+    times = (recent[from] = recent[from].filter((t) => now - t < 60_000));
+  if (times.length >= MAX_PER_MINUTE)
+    throw new Error("Too many images in a minute. Wait a moment");
   mkdirSync(dir(), { recursive: true, mode: 0o700 });
   pruneUploads();
+  if (uploadStats().bytes + bytes.length > MAX_TOTAL)
+    throw new Error("Image storage is full (200 MB). Use Clear now under Attached images in Settings");
+  times.push(now);
   const id = randomBytes(16).toString("hex") + "." + ext;
   writeFileSync(join(dir(), id), bytes, { mode: 0o600 });
   return id;

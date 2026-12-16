@@ -10,9 +10,13 @@ import base64
 import json
 import os
 import re
+import shutil
+import sqlite3
 import sys
+import tempfile
 import textwrap
 import time
+from urllib.parse import quote, unquote
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,7 +35,7 @@ CODEX_SKIP_PREFIXES = (
     "<INSTRUCTIONS>", "<recommended_plugins>",
 )
 
-SOURCES = ("claude", "codex")
+SOURCES = ("claude", "codex", "agy")
 
 # Scanning is cheap and reads both agents in one pass; --claude / --codex
 # filter the finished list rather than threading a mode through every layer.
@@ -74,6 +78,29 @@ def codex_roots():
     return [root] if root.is_dir() else []
 
 
+def agy_roots():
+    """Antigravity stores: <gemini dir>/antigravity-cli and /antigravity, or the one
+    named by ANTIGRAVITY_APP_DATA_DIR. A store counts when it holds conversations/*.db."""
+    gemini = Path(os.environ.get("ANTIGRAVITY_GEMINI_DIR") or Path.home() / ".gemini")
+    names = ["antigravity-cli", "antigravity"]
+    extra = os.environ.get("ANTIGRAVITY_APP_DATA_DIR")
+    if extra and extra not in names:
+        names.append(extra)
+    roots = []
+    for name in names:
+        root = Path(os.path.abspath(gemini / name))
+        if root not in roots and _agy_dbs(root / "conversations"):
+            roots.append(root)
+    return roots
+
+
+def _agy_dbs(folder):
+    try:
+        return sorted(p for p in Path(folder).iterdir() if p.name.endswith(".db"))
+    except OSError:
+        return []
+
+
 @dataclass
 class Session:
     path: str
@@ -110,11 +137,27 @@ def transcripts(root=None):
                   if _real_conversation(p)]
     for base in codex_roots():
         found += [(p, "codex") for p in base.rglob("rollout-*.jsonl")]
+    for base in agy_roots():
+        found += [(p, "agy") for p in _agy_dbs(base / "conversations")]
     return found
 
 
+def _file_time(path, source):
+    """Last change in seconds. An agy chat also changes in its write-ahead log."""
+    mtime = path.stat().st_mtime
+    if source == "agy":
+        try:
+            mtime = max(mtime, Path(str(path) + "-wal").stat().st_mtime)
+        except OSError:
+            pass
+    return mtime
+
+
 def detect_source(path):
-    """Codex rollouts open with a session_meta line; Claude transcripts do not."""
+    """Codex rollouts open with a session_meta line; Claude transcripts do not.
+    An agy chat is a .db file."""
+    if str(path).endswith(".db"):
+        return "agy"
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
             return "codex" if '"session_meta"' in handle.readline() else "claude"
@@ -133,12 +176,20 @@ def header(path, source=None):
     source = source or detect_source(path)
     if source == "codex":
         return _codex_header(path)
+    if source == "agy":
+        return _agy_header(path, *_agy_chat(path))
     cwd = branch = None
     for entry in entries(path):
         if entry.get("type") != "user" or not entry.get("cwd"):
             continue
         cwd, branch = entry["cwd"], entry.get("gitBranch") or "-"
         body = plain_text(entry.get("message", {}).get("content")).strip()
+        # A ! command: the command is the title; its output is not a prompt.
+        if body.startswith("<bash-stdout>"):
+            continue
+        shell = _BASH_INPUT_RE.match(body)
+        if shell:
+            body = "! " + shell.group(1).strip()
         if body and not body.startswith(SKIP_PREFIXES):
             return cwd, branch, sanitize_terminal_text(" ".join(body.split())), Path(path).stem
     return (cwd, branch, "(no prompt text)", Path(path).stem) if cwd else None
@@ -161,7 +212,16 @@ def _codex_header(path):
     return (cwd, "-", "(no prompt text)", sid) if cwd else None
 
 
+def _agy_header(path, steps, cwd):
+    prompt = next((s["user"] for s in steps if s.get("user")), None)
+    sid = Path(path).name[:-3]
+    if prompt:
+        return cwd, "-", sanitize_terminal_text(" ".join(prompt.split())), sid
+    return (cwd, "-", "(no prompt text)", sid) if cwd else None
+
+
 _REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+_BASH_INPUT_RE = re.compile(r"<bash-input>(.*?)</bash-input>", re.DOTALL)
 
 
 def _search_text(path, source):
@@ -171,7 +231,12 @@ def _search_text(path, source):
     sessions that actually discuss a term, not ones that merely carry the skill
     blurb that mentions it. Original case; callers lowercase to match."""
     parts = []
-    if source == "codex":
+    if source == "agy":
+        for step in _agy_chat(path)[0]:
+            text = step.get("user") or step.get("agent") or step.get("command", "").strip()
+            if text:
+                parts.append(text)
+    elif source == "codex":
         for entry in entries(path):
             p = entry.get("payload") or {}
             if entry.get("type") != "response_item" or p.get("type") != "message":
@@ -238,7 +303,7 @@ def search_local_transcripts(query="", root=None):
             continue
         if head:
             try:
-                mtime = path.stat().st_mtime
+                mtime = _file_time(path, source)
             except OSError:
                 continue
             found.append(Session(str(path), head[0], head[1], summary or head[2],
@@ -248,11 +313,11 @@ def search_local_transcripts(query="", root=None):
 
 
 def conversation_counts():
-    tally = {"claude": 0, "codex": 0, "last": 0.0}
+    tally = {"claude": 0, "codex": 0, "agy": 0, "last": 0.0}
     for path, source in transcripts():
         tally[source] = tally.get(source, 0) + 1
         try:
-            tally["last"] = max(tally["last"], path.stat().st_mtime)
+            tally["last"] = max(tally["last"], _file_time(path, source))
         except OSError:
             pass
     return tally
@@ -270,6 +335,180 @@ def relative_time(stamp, now=None):
             return "%d %s%s ago" % (count, unit, "" if count == 1 else "s")
     count = max(int(gap / 2592000), 1)
     return "%d month%s ago" % (count, "" if count == 1 else "s")
+
+
+# --- Antigravity -----------------------------------------------------------
+# A chat is a SQLite file whose steps hold protobuf. store.ts (agy.ts) reads the
+# same fields; test/golden.test.ts keeps the two in step.
+
+def _pb_fields(buf):
+    """(field, wire type, value) of one message; nested messages stay bytes. A
+    broken tail ends the list, because a row being written is not an error."""
+    out, i, size = [], 0, len(buf)
+    try:
+        while i < size:
+            key, i = _pb_varint(buf, i)
+            field, wire = key >> 3, key & 7
+            if field == 0:
+                break
+            if wire == 0:
+                value, i = _pb_varint(buf, i)
+            elif wire in (1, 5, 2):
+                length = 8 if wire == 1 else 4 if wire == 5 else None
+                if length is None:
+                    length, i = _pb_varint(buf, i)
+                if i + length > size:
+                    break
+                value, i = bytes(buf[i:i + length]), i + length
+            else:
+                break
+            out.append((field, wire, value))
+    except IndexError:
+        pass
+    return out
+
+
+def _pb_varint(buf, i):
+    result = shift = 0
+    while True:
+        byte = buf[i]
+        i += 1
+        result |= (byte & 0x7F) << shift
+        shift += 7
+        if not byte & 0x80:
+            return result, i
+
+
+def _pb_sub(msg, *path):
+    for number in path:
+        found = None
+        for field, wire, value in _pb_fields(msg) if msg is not None else ():
+            if field == number and wire == 2:
+                found = value
+                break
+        if found is None:
+            return None
+        msg = found
+    return msg
+
+
+def _pb_list(msg, *path):
+    parent = _pb_sub(msg, *path[:-1])
+    return [v for f, w, v in _pb_fields(parent) if f == path[-1] and w == 2] if parent is not None else []
+
+
+def _pb_str(msg, *path):
+    value = _pb_sub(msg, *path)
+    return value.decode("utf-8", "replace") if value is not None else ""
+
+
+def _pb_int(msg, *path):
+    parent = _pb_sub(msg, *path[:-1])
+    for field, wire, value in _pb_fields(parent) if parent is not None else ():
+        if field == path[-1] and wire == 0:
+            return value
+    return 0
+
+
+def _pb_millis(msg, *path):
+    stamp = _pb_sub(msg, *path)
+    return _pb_int(stamp, 1) * 1000 + _pb_int(stamp, 2) // 1000000 if stamp is not None else 0
+
+
+_AGY_SUMMARY_KEYS = ("CommandLine", "AbsolutePath", "TargetFile", "Path", "Query", "query", "Url",
+                     "Pattern", "DirectoryPath", "SearchDirectory", "SearchPath", "Prompt", "Description")
+
+
+def _agy_uri_path(uri):
+    """file:///a/b%20c to /a/b c. Anything else comes back unchanged."""
+    if not uri.startswith("file://"):
+        return uri
+    rest = uri[7:]
+    if not rest.startswith("/"):
+        rest = rest[rest.index("/"):] if "/" in rest else "/"
+    return unquote(rest)
+
+
+def _agy_args(text, pairs):
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except ValueError:
+        pass
+    args = {}
+    for pair in pairs:
+        value = _pb_str(pair, 2)
+        try:
+            args[_pb_str(pair, 1)] = json.loads(value)
+        except ValueError:
+            args[_pb_str(pair, 1)] = value
+    return args
+
+
+def _agy_tool(name, args, tool_type):
+    key = next((k for k in _AGY_SUMMARY_KEYS if isinstance(args.get(k), str) and args[k].strip()), None)
+    command = args.get("CommandLine")
+    return {"tool": name, "summary": " ".join(args[key].split()) if key else "",
+            "command": command if isinstance(command, str) else "", "type": tool_type}
+
+
+def _agy_step(idx, step_type, status, payload):
+    """The parts of a step the line renderer and the search use."""
+    step = {"idx": idx, "type": step_type, "time": _pb_millis(payload, 5, 1)}
+    failed = status == 7
+    if step_type == 14:
+        text = (_pb_str(payload, 19, 2) or _pb_str(payload, 19, 1)).strip()
+        if text:
+            step["user"] = text
+    elif step_type == 15:
+        text = _pb_str(payload, 20, 1).strip()
+        if text:
+            step["agent"] = text
+    elif step_type == 132:
+        call = _pb_sub(payload, 5, 4)
+        step.update(_agy_tool(_pb_str(call, 2) or "tool",
+                              _agy_args(_pb_str(call, 3), _pb_list(payload, 140, 1)), step_type))
+    elif step_type == 21:
+        command = _pb_str(payload, 28, 23) or _pb_str(payload, 28, 25) or _pb_str(payload, 28, 1)
+        step.update(_agy_tool("run_command", {"CommandLine": command}, step_type))
+    elif step_type == 8:
+        step.update(_agy_tool("view_file", {"AbsolutePath": _agy_uri_path(_pb_str(payload, 14, 1))}, step_type))
+    elif step_type == 9:
+        step.update(_agy_tool("list_dir", {"DirectoryPath": _agy_uri_path(_pb_str(payload, 15, 1))}, step_type))
+    elif step_type == 5:
+        step.update(_agy_tool("code_action",
+                              {"Description": _pb_str(payload, 10, 26) or _pb_str(payload, 10, 8)}, step_type))
+    return step
+
+
+def _agy_chat(path):
+    """([step], folder) of a chat file, read without creating a file next to it.
+    A chat that is open in agy has a write-ahead log, which a read-only open could not
+    read without writing a -shm beside it, so that case reads a copy in a temp folder."""
+    path = Path(os.path.abspath(path))
+    scratch = None
+    try:
+        if Path(str(path) + "-wal").exists():
+            scratch = tempfile.mkdtemp(prefix="cfind-agy-")
+            copy = os.path.join(scratch, "chat.db")
+            for ext in ("", "-wal", "-shm"):
+                if Path(str(path) + ext).exists():
+                    shutil.copyfile(str(path) + ext, copy + ext)
+            conn = sqlite3.connect("file:%s?mode=ro" % quote(copy), uri=True)
+        else:
+            conn = sqlite3.connect("file:%s?immutable=1" % quote(str(path)), uri=True)
+        try:
+            rows = conn.execute("SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx").fetchall()
+            steps = [_agy_step(i, t, s, bytes(p or b"")) for i, t, s, p in rows]
+            meta = conn.execute("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").fetchone()
+        finally:
+            conn.close()
+    finally:
+        if scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
+    folders = _pb_list(bytes(meta[0] or b""), 7) if meta else []
+    return steps, _agy_uri_path(folders[0].decode("utf-8", "replace")) if folders else ""
 
 
 # --- rendering -------------------------------------------------------------
@@ -320,8 +559,11 @@ def time_of_day(stamp):
 
 def render_transcript(path, width=100, show_all=False, ascii_only=False, source=None):
     """Transcript as [(style, text)] lines. Styles: user assistant tool meta."""
-    if (source or detect_source(path)) == "codex":
+    source = source or detect_source(path)
+    if source == "codex":
         return _render_codex(path, width, show_all, ascii_only)
+    if source == "agy":
+        return _render_agy(path, width, show_all, ascii_only)
     bar, gear, arrow = ("-", "*", "->") if ascii_only else ("─", "⚙", "⤷")
     width = max(int(width), 30)
     out = []
@@ -438,6 +680,45 @@ def _render_codex(path, width, show_all, ascii_only):
     return out or [("meta", "(nothing to show)")]
 
 
+def _render_agy(path, width, show_all, ascii_only):
+    """Antigravity chats: the user's turns, the agent's replies and its tool calls."""
+    bar, gear = ("-", "*") if ascii_only else ("─", "⚙")
+    width = max(int(width), 30)
+    out = []
+
+    def speaker(label, stamp, style):
+        tail = ("  " + stamp) if stamp else ""
+        fill = max(width - len(label) - len(tail) - 5, 3)
+        if out:
+            out.append(("meta", ""))
+        out.append((style, bar * 2 + " " + label + " " + bar * fill + tail))
+
+    def body(text):
+        for para in sanitize_terminal_text(text).splitlines():
+            if not para.strip():
+                out.append(("text", ""))
+                continue
+            for line in textwrap.wrap(para, width - 4) or [""]:
+                out.append(("text", "   " + line))
+
+    for step in _agy_chat(path)[0]:
+        clock = datetime.fromtimestamp(step["time"] // 1000).strftime("%H:%M") if step["time"] else ""
+        if step.get("user"):
+            speaker("You", clock, "user")
+            body(step["user"])
+        elif step.get("agent"):
+            speaker("Antigravity", clock, "assistant")
+            body(step["agent"])
+        elif step.get("tool"):
+            line = "   %s %s  %s" % (gear, sanitize_terminal_text(step["tool"]),
+                                     sanitize_terminal_text(step["summary"]))
+            out.append(("tool", line[:width - 1]))
+        elif show_all:
+            out.append(("meta", "   · step %d" % step["type"]))
+
+    return out or [("meta", "(nothing to show)")]
+
+
 def _within_roots(path):
     """True if path resolves inside a configured transcript store.
 
@@ -449,7 +730,8 @@ def _within_roots(path):
         target = Path(path).resolve()
     except OSError:
         return False
-    for root in projects_roots() + codex_roots():
+    stores = [root / "conversations" for root in agy_roots()]
+    for root in projects_roots() + codex_roots() + stores:
         try:
             root_real = root.resolve()
         except OSError:

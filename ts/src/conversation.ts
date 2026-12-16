@@ -1,7 +1,9 @@
 /** Structured local transcripts for the dashboard chat view. Remote sessions keep
  *  the line renderer, because store.py is the copy that runs on remote machines. */
-import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, openSync, readSync, statSync, type Stats } from "node:fs";
+import { agyStamp, isFinal, openAgy, readMeta, readSteps, type AgyDb, type AgyStep } from "./agy.ts";
 import { askCommand, askScript, titleCommand, titleScript } from "./asks.ts";
+import { withLinks, type PathLink } from "./paths.ts";
 import {
   codexText,
   plainText,
@@ -10,6 +12,7 @@ import {
   startsWithSkipped,
   stripReminders,
   toolArg,
+  type Source,
 } from "./store.ts";
 
 export interface ChatTool {
@@ -24,10 +27,12 @@ export interface ChatMessage {
   text: string;
   time?: number;
   tool?: ChatTool;
-  /** Data URLs of images in a user message. */
+  /** Data URLs of images in a user message or a tool result. */
   images?: string[];
   /** The agent's `cfind ask` question, shown in full in place of the command. */
   question?: boolean;
+  /** File paths in the text that open the file. */
+  links?: PathLink[];
 }
 
 const MAX_MESSAGES = 400,
@@ -138,6 +143,28 @@ function localCommand(
   return output ? { output: output[2]! } : undefined;
 }
 
+/** A `! command` typed in Claude Code, and its output: logged as two user turns
+ *  in tags, or one turn when the dashboard ran it. cfind escapes < > & in them. */
+function shellCommand(
+  text: string,
+): { command?: string; output?: string; error?: boolean } | undefined {
+  const unescape = (s: string) =>
+    s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  const input = /^<bash-input>([\s\S]*?)<\/bash-input>/.exec(text),
+    out =
+      /<bash-stdout>([\s\S]*?)<\/bash-stdout>\s*<bash-stderr>([\s\S]*?)<\/bash-stderr>/.exec(
+        text,
+      );
+  if (!input && !(out && text.startsWith("<bash-stdout>"))) return undefined;
+  const stdout = unescape(out?.[1] ?? "").trim(),
+    stderr = unescape(out?.[2] ?? "").trim();
+  return {
+    command: input ? unescape(input[1]!).trim() : undefined,
+    output: out ? [stdout, stderr].filter(Boolean).join("\n") : undefined,
+    error: !stdout && !!stderr,
+  };
+}
+
 /** Message state for one transcript, built one record at a time. */
 class Parser {
   out: ChatMessage[] = [];
@@ -150,9 +177,13 @@ class Parser {
   // caveat, then the command and its output, all with the caveat's promptId.
   private localPrompts = new Set<unknown>();
   private localNote?: ChatMessage;
-  readonly codex: boolean;
-  constructor(codex: boolean) {
-    this.codex = codex;
+  /** The last `! command` row, which its output turn fills in. */
+  private shellRow?: string;
+  readonly source: Source;
+  /** The chat's folder, for relative paths in its messages. */
+  cwd?: string;
+  constructor(source: Source) {
+    this.source = source;
   }
 
   private get count() {
@@ -194,11 +225,13 @@ class Parser {
   private titled(id: string, title: string, time?: number) {
     this.push({ id, role: "note", text: `Title: ${clean(title)}`, time });
   }
-  private result(id: string, output: string, error = false) {
+  private result(id: string, output: string, error = false, content?: unknown) {
     const m = this.tools.get(id);
     if (m?.tool) {
       m.tool.output = clean(output, MAX_TOOL_TEXT);
       m.tool.error = error || undefined;
+      const pics = images(content);
+      if (pics.length) m.images = pics.slice(0, 4);
       this.changed.add(m);
     }
   }
@@ -214,8 +247,51 @@ class Parser {
   }
 
   handle(entry: Record<string, any>) {
-    if (this.codex) this.codexEntry(entry);
+    const cwd = entry["cwd"] ?? entry["payload"]?.cwd;
+    if (typeof cwd === "string" && cwd) this.cwd = cwd;
+    if (this.source === "codex") this.codexEntry(entry);
     else this.claudeEntry(entry);
+  }
+
+  /** Drops the messages of steps from `from` on, so a step that changed is read again. */
+  rewind(from: number) {
+    for (let m; (m = this.out.at(-1)) && Number.parseInt(m.id) >= from; ) {
+      this.out.pop();
+      this.tools.delete(m.id);
+      this.changed.delete(m);
+    }
+  }
+
+  /** An Antigravity step. Message ids start with the step number, which rewind() reads. */
+  agyStep(step: AgyStep) {
+    const id = String(step.idx),
+      time = step.time || undefined;
+    if (step.user) {
+      const pics = step.user.images.slice(0, 4);
+      this.push({
+        id,
+        role: "user",
+        text: clean(step.user.text),
+        time,
+        images: pics.length ? pics : undefined,
+      });
+    } else if (step.agent) this.push({ id, role: "assistant", text: clean(step.agent), time });
+    else if (step.tool) {
+      const t = step.tool,
+        shell = t.name === "run_command" && t.command,
+        asked = shell ? askCommand(t.command, true) : undefined,
+        titled = shell ? titleCommand(t.command) : undefined;
+      if (asked) return this.ask(id, asked, time);
+      if (titled) return this.titled(id, titled, time);
+      this.tool(id, t.name, t.summary, pretty(t.args), time);
+      // A step still running has no output yet.
+      if (t.output || isFinal(step.status)) this.result(id, t.output, t.error);
+    }
+  }
+
+  /** The last step waits for the user to approve it. */
+  agyApproval(step: AgyStep) {
+    this.push({ id: `${step.idx}:approval`, role: "note", text: "Waiting for your approval", time: step.time || undefined });
   }
 
   private codexEntry(entry: Record<string, any>) {
@@ -271,7 +347,7 @@ class Parser {
       p.type === "custom_tool_call_output" ||
       p.type === "local_shell_call_output"
     )
-      this.result(String(p.call_id), codexOutput(p.output));
+      this.result(String(p.call_id), codexOutput(p.output), false, p.output);
   }
 
   private claudeEntry(entry: Record<string, any>) {
@@ -282,6 +358,20 @@ class Parser {
     if (kind === "user" && typeof content === "string") {
       if (entry["isMeta"] && content.startsWith("<local-command-caveat>")) {
         this.localPrompts.add(entry["promptId"]);
+        return;
+      }
+      const shell = shellCommand(content);
+      if (shell) {
+        const id = String(entry["uuid"] ?? this.count);
+        const row = this.shellRow ? this.tools.get(this.shellRow) : undefined;
+        // Output with no open row (its command was trimmed or already has output) gets its own row.
+        if (shell.command !== undefined || !row || row.tool?.output !== undefined) {
+          const command = shell.command ?? "";
+          this.tool(id, "Shell", command ? "! " + command : "! command output", command, time);
+          this.shellRow = id;
+        }
+        if (shell.output !== undefined)
+          this.result(this.shellRow!, shell.output || "(no output)", shell.error);
         return;
       }
       const local =
@@ -349,6 +439,7 @@ class Parser {
             String(b.tool_use_id),
             resultText(b.content),
             !!b.is_error,
+            b.content,
           );
       const text = stripPasteTags(stripReminders(plainText(content))).trim(),
         pics = images(content);
@@ -420,45 +511,140 @@ export class ConversationReader {
   private offset = 0;
   private pending = Buffer.alloc(0);
   readonly path: string;
+  /** An Antigravity chat is a database: `offset` and `agyTime` are its size and time
+   *  with its log, `agyFrom` the first step to read again (new, or still running). */
+  private readonly agy: boolean;
+  private agyTime = 0;
+  private agyFrom = 0;
+  private agyOpen?: number;
+  private agyTail?: AgyStep;
   constructor(path: string) {
     this.path = path;
+    this.agy = path.endsWith(".db");
+  }
+
+  /** True once a read has started; the first read of a big chat is `load()`. */
+  get started(): boolean {
+    return this.ino !== -1;
   }
 
   /** "reset" when the file was replaced or cut short; otherwise the new or changed
    *  messages that are still in view. */
   update(): "reset" | ChatView {
-    const st = statSync(this.path);
-    let reset = false;
-    if (st.ino !== this.ino || st.size < this.offset + this.pending.length) {
-      reset = this.ino !== -1;
-      this.ino = st.ino;
-      this.parser = undefined;
-      this.offset = 0;
-      this.pending = Buffer.alloc(0);
-    }
-    let at = this.offset + this.pending.length;
+    if (this.agy) return this.agyUpdate();
+    const st = statSync(this.path),
+      reset = this.begin(st);
     // An open chat checks every second; most checks find nothing new.
-    if (at < st.size) {
-      const fd = openSync(this.path, "r");
-      try {
-        const chunk = Buffer.allocUnsafe(Math.min(4 * 1024 * 1024, st.size - at));
-        while (at < st.size) {
-          const n = readSync(
-            fd,
-            chunk,
-            0,
-            Math.min(chunk.length, st.size - at),
-            at,
-          );
-          if (!n) break;
-          at += n;
-          this.lines(Buffer.concat([this.pending, chunk.subarray(0, n)]));
-          this.parser?.trim();
-        }
-      } finally {
-        closeSync(fd);
+    this.readSlices(st.size, Infinity);
+    return this.finish(reset);
+  }
+
+  /** The first read of a chat, in 1 MB slices with a turn of the event loop
+   *  between them, so a 300 MB file does not hold up other requests. */
+  async load(): Promise<void> {
+    if (this.agy) return this.agyLoad();
+    const st = statSync(this.path);
+    this.begin(st);
+    while (this.readSlices(st.size, 1 << 20)) await new Promise((r) => setImmediate(r));
+    this.finish(false);
+  }
+
+  private agyUpdate(): "reset" | ChatView {
+    const now = agyStamp(this.path),
+      reset = this.ino !== -1 && now.ino !== this.ino;
+    if (!reset && this.parser && now.size === this.offset && now.mtime === this.agyTime)
+      return { messages: [], omitted: 0 };
+    const h = openAgy(this.path);
+    try {
+      if (reset || !this.parser) {
+        this.parser = new Parser("agy");
+        this.agyFrom = 0;
       }
+      this.agyBegin(h);
+      while (this.agyRead(h, -1) > 0);
+      this.agyEnd(now);
+    } finally {
+      h.close();
     }
+    const changed = this.parser.changed;
+    this.parser.changed = new Set();
+    return reset ? "reset" : this.view(changed);
+  }
+
+  private async agyLoad(): Promise<void> {
+    const now = agyStamp(this.path), h = openAgy(this.path);
+    try {
+      this.parser = new Parser("agy");
+      this.agyFrom = 0;
+      this.agyBegin(h);
+      while (this.agyRead(h, 200) > 0) await new Promise((r) => setImmediate(r));
+      this.agyEnd(now);
+    } finally {
+      h.close();
+    }
+    this.parser.changed = new Set();
+  }
+
+  private agyBegin(h: AgyDb) {
+    const p = this.parser!;
+    p.rewind(this.agyFrom);
+    p.cwd = readMeta(h).workspaces[0] ?? p.cwd;
+    this.agyOpen = this.agyTail = undefined;
+  }
+
+  /** Feeds the next steps; how many it read. */
+  private agyRead(h: AgyDb, limit: number): number {
+    const steps = readSteps(h, this.agyTail ? this.agyTail.idx + 1 : this.agyFrom, limit);
+    for (const step of steps) {
+      this.parser!.agyStep(step);
+      if (!isFinal(step.status)) this.agyOpen ??= step.idx;
+      this.agyTail = step;
+    }
+    this.parser!.trim();
+    return steps.length;
+  }
+
+  private agyEnd(now: { size: number; mtime: number; ino: number }) {
+    const last = this.agyTail;
+    if (last?.pending) this.parser!.agyApproval(last);
+    if (last) this.agyFrom = this.agyOpen ?? last.idx + 1;
+    this.ino = now.ino;
+    this.offset = now.size;
+    this.agyTime = now.mtime;
+  }
+
+  private begin(st: Stats): boolean {
+    if (st.ino === this.ino && st.size >= this.offset + this.pending.length) return false;
+    const reset = this.ino !== -1;
+    this.ino = st.ino;
+    this.parser = undefined;
+    this.offset = 0;
+    this.pending = Buffer.alloc(0);
+    return reset;
+  }
+
+  /** Reads up to `limit` bytes of what is new. True when more remains. */
+  private readSlices(size: number, limit: number): boolean {
+    let at = this.offset + this.pending.length;
+    const stop = Math.min(size, at + limit);
+    if (at >= size) return false;
+    const fd = openSync(this.path, "r");
+    try {
+      const chunk = Buffer.allocUnsafe(Math.min(4 * 1024 * 1024, stop - at));
+      while (at < stop) {
+        const n = readSync(fd, chunk, 0, Math.min(chunk.length, stop - at), at);
+        if (!n) return false;
+        at += n;
+        this.lines(Buffer.concat([this.pending, chunk.subarray(0, n)]));
+        this.parser?.trim();
+      }
+    } finally {
+      closeSync(fd);
+    }
+    return at < size;
+  }
+
+  private finish(reset: boolean): "reset" | ChatView {
     // A last line without its newline still counts once it is complete JSON, as in
     // a full read. A later newline then only adds an empty line.
     if (this.pending.length && this.record(this.pending.toString("utf8"))) {
@@ -477,7 +663,7 @@ export class ConversationReader {
     const p = this.parser;
     if (!p) return { messages: [], omitted: 0 };
     const shown = p.out.slice(-MAX_MESSAGES),
-      messages = only ? shown.filter((m) => only.has(m)) : shown;
+      messages = (only ? shown.filter((m) => only.has(m)) : shown).map((m) => withLinks(m, p.cwd));
     // Newest images first, until the response budget is used.
     let budget = MAX_IMAGE_CHARS;
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -526,7 +712,7 @@ export class ConversationReader {
     if (!entry || typeof entry !== "object" || Array.isArray(entry))
       return false;
     // detectSource() reads the first 400 characters of the file.
-    this.parser ??= new Parser(line.slice(0, 400).includes('"session_meta"'));
+    this.parser ??= new Parser(line.slice(0, 400).includes('"session_meta"') ? "codex" : "claude");
     this.parser.handle(entry as Record<string, any>);
     return true;
   }

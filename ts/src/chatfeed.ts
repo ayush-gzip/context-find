@@ -9,6 +9,7 @@ interface Feed {
   poll?: ReturnType<typeof setInterval>;
   queued?: ReturnType<typeof setTimeout>;
   linger?: ReturnType<typeof setTimeout>;
+  loading?: Promise<void>;
 }
 
 /** Pushes new transcript messages to open chats the moment the file changes. A
@@ -18,6 +19,18 @@ export class ChatFeeds {
   private lingerMs: number;
   constructor(lingerMs = 30000) {
     this.lingerMs = lingerMs;
+  }
+
+  /** Reads a chat that was never read before in slices that let other requests run.
+   *  Call it before view() or subscribe(); they then read only what is new. */
+  async prime(path: string): Promise<void> {
+    const f = this.feed(path);
+    if (f.reader.started && !f.loading) return;
+    f.loading ??= f.reader.load().finally(() => {
+      f.loading = undefined;
+      this.release(path, f);
+    });
+    await f.loading;
   }
 
   /** The newest messages of a transcript; open chats get any change first. */
@@ -49,6 +62,11 @@ export class ChatFeeds {
       f.peers.delete(send);
       this.release(path, f);
     };
+  }
+
+  /** The chat is open in a dashboard tab or on a phone. */
+  watched(path: string) {
+    return !!this.feeds.get(path)?.peers.size;
   }
 
   private feed(path: string) {
@@ -83,6 +101,7 @@ export class ChatFeeds {
   }
 
   private check(f: Feed, rethrow = false) {
+    if (f.loading) return;
     let r: ReturnType<ConversationReader["update"]>;
     try {
       r = f.reader.update();

@@ -29,7 +29,7 @@ test(
     // A scratch tmux server: the test never touches the default one.
     writeFileSync(
       join(dir, "tmux"),
-      `#!/bin/sh\nexec tmux -L ${socket} "$@"\n`,
+      `#!/bin/sh\nexec tmux -L ${socket} -f /dev/null "$@"\n`,
       { mode: 0o700 },
     );
     // Print mode answers like Claude; the terminal run records how it started.
@@ -78,7 +78,7 @@ if(!args.includes('-p')){
       }
     };
     try {
-      await assert.rejects(w.openInTerminal(codex.id), /Only Claude agents/);
+      await assert.rejects(w.openInTerminal(codex.id), /Only Claude and Antigravity agents/);
       await assert.rejects(w.openInTerminal(fresh.id), /no session yet/);
 
       const a = await w.create("personal", dir, "hi");

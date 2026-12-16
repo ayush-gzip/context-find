@@ -1,5 +1,67 @@
 # Codex live TUI owner record: investigation and test results
 
+## 2026-11-06: open Codex windows from the helper's loaded threads
+
+### Window-close test (scratch tmux, read-only probe)
+Setup: `tmux -L cfind-codex-test-$$ -f /dev/null`, `codex` in a scratch folder, prompt
+"Reply with OK only", probe = `thread/loaded/list` + `thread/read` (includeTurns false),
+no resume, no subscribe. Two runs. The tmux servers and sockets were removed after.
+
+- Window open, idle after the reply: thread loaded, status `idle`.
+- Run 1: `/quit` at 21:47:24. Loaded at +0 s, +35 s gone for the helper-side title thread,
+  the real thread still loaded at +40 s, gone at +105 s (checked at 21:49:11).
+- Run 2 (3 s poll plus notifications): window quit about 21:49:59. The side thread
+  got `thread/status/changed {notLoaded}` then `thread/closed` at 21:50:43. The real
+  thread got the same two notices at 21:50:58, about 60 s after the quit.
+- Result: a thread DOES leave `thread/loaded/list` when its window closes, but only after
+  about 60 s (the helper unloads a thread about a minute after its last client leaves).
+  So "open" lags a close by up to about 1 min.
+- Notifications reach a client that never subscribed: `thread/started`,
+  `thread/status/changed` (active, idle, notLoaded), `thread/closed`, `thread/name/updated`.
+- Each Codex window also makes a second loaded thread (no file, `environments: []`) for
+  its title. It matches no session file, so it never reaches the board.
+- The user's long-open terminal window (since Thursday) stayed loaded and idle, so an idle
+  open window is not unloaded.
+
+### Design
+- `CodexLoaded` in `ts/src/codex.ts`: its own `CodexRPC` connection. Every 3 s it lists
+  loaded threads and reads each one's status. It also applies `thread/started`,
+  `thread/status/changed` and `thread/closed` at once. Async, one poll at a time.
+- Skips quietly when the helper socket file does not exist, and never starts the helper.
+  It only calls list and read. A broken connection drops the view and retries next poll.
+- `Monitor` starts it in `start()` (only when a Codex profile exists) and stops it in `stop()`.
+  A change nudges the monitor so the stream updates in about 200 ms.
+- `Monitor.snapshot()` marks the matching Codex sessions `open: true`. State:
+  active -> running, active with a waiting flag -> waiting, idle -> idle,
+  systemError -> unknown. Claude live records are untouched.
+- Board: the web board (`dashboard.js`, `ids` of profile|sid) and the iPhone app
+  (`model.agent(for:)` by sid or history path) both skip sessions that a workspace agent
+  owns, and show other sessions with `open`. No app change needed. `tmux` is not set, so
+  the Codex composer rule applies (queue or continue), as before.
+- No lsof per snapshot. Codex windows started with `--no-daemon` are NOT counted (they
+  would need an lsof call per session).
+
+### Test cases (`ts/test/codex_loaded.test.ts`, fake stdio helper)
+| Case | Expected | Actual |
+| --- | --- | --- |
+| active / active+approval / idle / systemError / ghost thread with no file | running, waiting, idle, unknown, nothing | pass |
+| thread not loaded | not open | pass |
+| helper stops listing a thread | thread leaves, other stays | pass |
+| status, started, closed, notLoaded notices (poll set to 10 min) | board follows, listeners called | pass |
+| no socket file | quiet, no open, no errors | pass |
+Also run: `monitor.test.ts`, `codex_controls.test.ts` pass (14). Smoke run against the real
+helper (read-only) showed the user's open chat as open and idle.
+
+### Not verified
+- Double card for an attached agent is checked by reading `dashboard.js` and `ListViews.swift`
+  only, not by a render test.
+- A thread cfind attached (resume) stays loaded after its window closes. If that agent is
+  later dismissed from the workspace, the session could show as open until cfind restarts.
+- `--no-daemon` windows, and a window that crashes (helper may keep the thread longer).
+
+### Rerun
+`cd ts && node --loader ./test/typescript-loader.mjs --test test/codex_loaded.test.ts`
+
 Date: 2026-10-27 (Asia/Kolkata).
 Repository: `/Users/ayush/Documents/Personal/context-find`.
 

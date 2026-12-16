@@ -50,6 +50,7 @@ iPhone build: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebui
 | 13 | Web: Shift+Tab, click, `!` hint, `! ls` output, next message context, no page errors | as described | pass (headless Chrome, scratch server, fake Claude) |
 | 14 | `!` as the first message of an old session | refused with "Send a message first" | pass (headless probe) |
 | 15 | iPhone build with mode button | builds | pass |
+| 16 | 2026-11-10: a `!` command over 300 characters sent to a terminal chat | The "Sent to its terminal, not read yet" bubble goes when the Shell row shows. Bug: the row title is cut at 300 characters, so the match failed. The bubble stayed, with a Send now link. Fix: `outbox()` in `dashboard.js` also matches `m.tool.input`. | pass (`test/dashboard_outbox.test.ts`, real parser row) |
 
 ## Re-run before touching this area
 

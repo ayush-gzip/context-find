@@ -38,6 +38,9 @@
         <button data-page="sessions" class="nav-item">
           <span>≡</span> Sessions
         </button>
+        <button data-page="todos" class="nav-item">
+          <span></span> To do <em id="todo-count" hidden>0</em>
+        </button>
         <button data-page="machines" class="nav-item">
           <span>▣</span> Machines
         </button>
@@ -163,6 +166,18 @@
     <dialog id="image-dialog" class="image-viewer" aria-label="Image">
       <img alt="Attached image" />
     </dialog>
+    <section id="preview-pane" class="preview-pane" hidden aria-label="Preview">
+      <div class="preview-resize" title="Drag to resize"></div>
+      <div class="preview-head">
+        <div><strong class="preview-name"></strong><small class="preview-path"></small></div>
+        <button type="button" class="button" data-preview-copy>Copy Path</button>
+        <button type="button" class="button" data-preview-app="open" hidden>Open</button>
+        <button type="button" class="button" data-preview-app="reveal" hidden>Show in Finder</button>
+        <button type="button" class="icon-button" data-preview-reload aria-label="Reload" title="Reload">↻</button>
+        <button type="button" class="icon-button" data-preview-hide aria-label="Hide preview" title="Hide">×</button>
+      </div>
+      <div class="preview-body"></div>
+    </section>
     <dialog id="palette" class="palette" aria-label="Command menu">
       <input
         id="palette-q"
@@ -186,6 +201,8 @@
         <dd>Agents</dd>
         <dt><kbd>G</kbd> <kbd>S</kbd></dt>
         <dd>Sessions</dd>
+        <dt><kbd>G</kbd> <kbd>T</kbd></dt>
+        <dd>To do</dd>
         <dt><kbd>G</kbd> <kbd>U</kbd></dt>
         <dd>Usage</dd>
         <dt><kbd>G</kbd> <kbd>M</kbd></dt>
@@ -203,8 +220,9 @@
       </dl>
     </dialog>
     <div id="toast" class="toast" role="status" hidden></div>
-    <script>
+    <script nonce="__NONCE__">
       window.CFIND_TOKEN = "__TOKEN__";
+      window.CFIND_VERSION = "__VERSION__";
     </script>
     <script src="/markdown.js" defer></script>
     <script src="/delta.js" defer></script>

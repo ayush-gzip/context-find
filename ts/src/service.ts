@@ -5,14 +5,16 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dashboardProfiles, monitorDir } from "./monitor.ts";
-import { installClaudeProfile } from "./collector.ts";
+import { installAgyHooks, installClaudeProfile, installCodexHooks } from "./collector.ts";
 
 export function serviceState(): {
   pid: number;
@@ -52,6 +54,52 @@ const xml = (s: string) =>
         "'": "&apos;",
       })[c]!,
   );
+const configFile = () => join(monitorDir(), "config.json");
+/** Folders given with --extra-dir. launchd and background starts run the daemon
+ *  without the caller's arguments, so the daemon reads them from here. */
+export function savedExtraDirs(): string[] {
+  try {
+    const dirs = JSON.parse(readFileSync(configFile(), "utf8")).extraDirs;
+    return Array.isArray(dirs)
+      ? dirs.filter((d): d is string => typeof d === "string" && isAbsolute(d))
+      : [];
+  } catch {
+    return [];
+  }
+}
+/** Saves only folders that exist. Returns what it saved. */
+export function saveExtraDirs(dirs: string[]): string[] {
+  const kept = [...new Set(dirs.map((d) => resolve(d)))].filter((d) => {
+    try {
+      return statSync(d).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+  mkdirSync(monitorDir(), { recursive: true, mode: 0o700 });
+  const temp = configFile() + `.${process.pid}.tmp`;
+  writeFileSync(temp, JSON.stringify({ extraDirs: kept }, null, 2) + "\n", {
+    mode: 0o600,
+  });
+  renameSync(temp, configFile());
+  return kept;
+}
+/** Settings that choose the stores and the data folder; launchd starts the
+ *  daemon with none of the caller's environment. */
+export function launchdEnv(env = process.env): Record<string, string> {
+  const out: Record<string, string> = {
+    PATH: env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
+  };
+  for (const key of [
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CFIND_DATA_DIR",
+    "ANTIGRAVITY_GEMINI_DIR",
+    "ANTIGRAVITY_APP_DATA_DIR",
+  ])
+    if (env[key]) out[key] = env[key]!;
+  return out;
+}
 const label = "com.context-find.dashboard";
 const plist = () =>
   join(homedir(), "Library", "LaunchAgents", label + ".plist");
@@ -96,6 +144,15 @@ export async function serviceCommand(
   if (action === "install") {
     for (const p of dashboardProfiles().filter((p) => p.source === "claude"))
       installClaudeProfile(dirname(p.path), p.id, dir);
+    for (const p of dashboardProfiles().filter((p) => p.source === "codex"))
+      installCodexHooks(dirname(p.path));
+    // One hooks file serves every Antigravity store.
+    if (dashboardProfiles().some((p) => p.source === "agy"))
+      try {
+        installAgyHooks(undefined, dir);
+      } catch (error) {
+        console.error(`Antigravity hooks not installed: ${(error as Error).message}`);
+      }
     if (process.platform === "darwin") {
       const path = plist();
       mkdirSync(dirname(path), { recursive: true });
@@ -110,7 +167,7 @@ export async function serviceCommand(
       ];
       writeFileSync(
         path,
-        `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Label</key><string>${label}</string><key>ProgramArguments</key><array>${args.map((a) => `<string>${xml(a)}</string>`).join("")}</array><key>EnvironmentVariables</key><dict><key>PATH</key><string>${xml(process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin")}</string>${process.env["CODEX_HOME"] ? `<key>CODEX_HOME</key><string>${xml(process.env["CODEX_HOME"])}</string>` : ""}</dict><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>StandardOutPath</key><string>${xml(join(dir, "service.log"))}</string><key>StandardErrorPath</key><string>${xml(join(dir, "service.log"))}</string></dict></plist>\n`,
+        `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Label</key><string>${label}</string><key>ProgramArguments</key><array>${args.map((a) => `<string>${xml(a)}</string>`).join("")}</array><key>EnvironmentVariables</key><dict>${Object.entries(launchdEnv()).map(([k, v]) => `<key>${k}</key><string>${xml(v)}</string>`).join("")}</dict><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>StandardOutPath</key><string>${xml(join(dir, "service.log"))}</string><key>StandardErrorPath</key><string>${xml(join(dir, "service.log"))}</string></dict></plist>\n`,
         { mode: 0o600 },
       );
       if (existing) {

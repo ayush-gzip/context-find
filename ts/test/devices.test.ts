@@ -178,3 +178,169 @@ test("a repeated client id returns the first result and sends once", async () =>
     s.close();
   }
 });
+
+/** Status, body and headers of a GET with any headers, Host included. */
+const get = (port: number, path: string, headers: Record<string, string>) =>
+  new Promise<{ status: number; body: string; headers: any }>((resolve, reject) => {
+    request({ host: "127.0.0.1", port, path, headers }, (res) => {
+      let body = "";
+      res.on("data", (d) => (body += d));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body, headers: res.headers }));
+    })
+      .on("error", reject)
+      .end();
+  });
+
+/** Reads an event stream in the background; `until` waits for new text. */
+function sseReader(res: Response) {
+  const reader = res.body!.getReader(), decoder = new TextDecoder();
+  let text = "", from = 0, closed = false;
+  void (async () => {
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        text += decoder.decode(value);
+      }
+    } catch {}
+    closed = true;
+  })();
+  return {
+    get closed() {
+      return closed;
+    },
+    stop: () => reader.cancel().catch(() => {}),
+    /** The text since the last call, once `done` holds for it, it closes, or time is up. */
+    async until(done: (t: string) => boolean, ms = 3000) {
+      const end = Date.now() + ms;
+      while (!done(text.slice(from)) && !closed && Date.now() < end)
+        await new Promise((r) => setTimeout(r, 10));
+      const out = text.slice(from);
+      from = text.length;
+      return out;
+    },
+  };
+}
+
+test("A1: the page with the Mac token loads only for a request from the Mac", async () => {
+  const s = await serve();
+  try {
+    const devices = new Devices(join(s.home, "metrics", "devices.json"));
+    devices.setHost("mac.tail1234.ts.net");
+    const { code } = devices.startPairing();
+    const phone = `Bearer ${devices.pair(code, "iPhone").token}`;
+    const local = `127.0.0.1:${s.port}`;
+
+    const page = await get(s.port, "/", { host: local });
+    assert.equal(page.status, 200);
+    assert.ok(page.body.includes(s.token));
+    assert.equal(page.headers["x-frame-options"], "DENY");
+    const csp = page.headers["content-security-policy"];
+    assert.match(csp, /frame-ancestors 'none'/);
+    // The inline token script runs only with this response's nonce.
+    const nonce = /'nonce-([^']+)'/.exec(csp)![1];
+    assert.ok(page.body.includes(`<script nonce="${nonce}">`));
+    assert.match(csp, /script-src 'self' 'nonce-/);
+    assert.equal((await get(s.port, "/dashboard.js", { host: local })).headers["content-security-policy"], "frame-ancestors 'none'");
+
+    // Through the tailnet proxy: its own Host, or a local Host with forwarding headers.
+    for (const headers of [
+      { host: "mac.tail1234.ts.net" },
+      { host: local, "x-forwarded-for": "100.64.0.2" },
+      { host: local, "x-forwarded-host": "mac.tail1234.ts.net" },
+      { host: local, forwarded: "for=100.64.0.2" },
+    ]) {
+      const r = await get(s.port, "/", headers);
+      assert.equal(r.status, 403, JSON.stringify(headers));
+      assert.ok(!r.body.includes(s.token));
+      // The Mac token does not work there either, not even on the Mac-only routes.
+      assert.equal((await get(s.port, `/api/devices?t=${s.token}`, headers)).status, 403);
+      assert.equal((await get(s.port, `/api/workspace?t=${s.token}`, headers)).status, 403);
+    }
+    // The phone still works through the proxy.
+    assert.equal(
+      (await get(s.port, "/api/workspace", { host: "mac.tail1234.ts.net", authorization: phone, "x-forwarded-for": "100.64.0.2" })).status,
+      200,
+    );
+    assert.equal((await get(s.port, `/api/devices?t=${s.token}`, { host: local })).status, 200);
+  } finally {
+    s.close();
+  }
+});
+
+test("A2: a request target that is not a URL gets 400 and the daemon keeps running", async () => {
+  const s = await serve();
+  try {
+    const { connect } = await import("node:net");
+    const reply = await new Promise<string>((resolve, reject) => {
+      const sock = connect(s.port, "127.0.0.1", () =>
+        sock.write(`GET http://a:b/ HTTP/1.1\r\nHost: 127.0.0.1:${s.port}\r\nConnection: close\r\n\r\n`),
+      );
+      let text = "";
+      sock.on("data", (d) => (text += d));
+      sock.on("end", () => resolve(text));
+      sock.on("error", reject);
+    });
+    assert.match(reply, /^HTTP\/1\.1 400/);
+    assert.equal((await fetch(`${s.base}/api/workspace?t=${s.token}`)).status, 200);
+  } finally {
+    s.close();
+  }
+});
+
+test("A3: removing a phone ends its open streams; A4: phones never get sign-in output", async () => {
+  const s = await serve();
+  try {
+    const devices = new Devices(join(s.home, "metrics", "devices.json"));
+    const pair = () => {
+      const { code } = devices.startPairing();
+      return devices.pair(code, "iPhone");
+    };
+    const a = pair(), b = pair();
+    const open = (token?: string) =>
+      fetch(`${s.base}/api/events?delta=1${token ? "" : `&t=${s.token}`}`, {
+        headers: token ? { authorization: `Bearer ${token}` } : {},
+      });
+    const mac = sseReader(await open()),
+      phone = sseReader(await open(a.token)),
+      other = sseReader(await open(b.token));
+    const first = (t: string) => t.includes("event: workspace\n");
+    // The Mac page gets the dashboard build; the phone app has no use for it.
+    const macStart = await mac.until((t) => t.includes("event: version\n"));
+    assert.match(macStart, /"logins":\[\]/);
+    assert.match(macStart, /event: version\ndata: "\d/);
+    const phoneStart = await phone.until(first);
+    assert.ok(!phoneStart.includes('"logins"'));
+    await other.until(first);
+    const viaApi = await fetch(s.base + "/api/workspace", {
+      headers: { authorization: `Bearer ${a.token}` },
+    }).then((r) => r.json());
+    assert.equal(viaApi.logins, undefined);
+
+    // A sign-in writes output: the Mac stream gets it, the phone stream does not.
+    const ws = s.workspace as any;
+    ws.logins.set("claude", { child: { kill() {} }, output: "SIGNIN-MARKER", state: "running" });
+    ws.emit();
+    assert.ok((await mac.until((t) => t.includes("SIGNIN-MARKER"))).includes("SIGNIN-MARKER"));
+    // One more change, so the phone gets a frame after the sign-in change.
+    ws.agents.push({ id: "probe", profile: "claude", cwd: "/", state: "complete", messages: [] });
+    ws.emit();
+    const seen = await phone.until((t) => t.includes("probe"));
+    assert.ok(seen.includes("probe"));
+    assert.ok(!seen.includes("SIGNIN-MARKER"));
+    assert.ok(!(phoneStart + seen).includes("event: version"), "phones get no version");
+    ws.logins.clear();
+
+    // Removing phone a ends its stream at once; phone b keeps its stream.
+    assert.equal(
+      (await s.post(`/api/devices?t=${s.token}`, { action: "revoke", id: a.id })).status,
+      200,
+    );
+    await phone.until(() => false, 2000);
+    assert.ok(phone.closed, "the removed phone's stream closed");
+    assert.ok(!other.closed);
+    await Promise.all([mac.stop(), other.stop()]);
+  } finally {
+    s.close();
+  }
+});

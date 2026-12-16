@@ -111,9 +111,33 @@ restarted to load hooks; quota telemetry arrives when a terminal status line run
 Print/SDK sessions do not necessarily publish quota telemetry. The UI never fills
 missing quotas with estimated values.
 
+### Goals and open questions (`cfind todo`)
+
+Each project has one list of goals and open questions. The project is the git root
+of the folder an agent works in. Agents use these commands:
+
+```
+cfind todo                      # show the open items
+cfind todo add "GOAL"           # add a goal
+cfind todo ask "QUESTION"       # add a question, without marking the chat as waiting
+cfind todo step "STEP"          # add a step that belongs to this chat
+cfind ask "QUESTION"            # mark the chat as waiting, and add the question
+cfind todo answer N "ANSWER"    # record an answer given in chat
+cfind todo done N               # close an item (reopen N, drop N)
+```
+
+The dashboard's To do view shows every list, without steps. Each chat's To do button shows its own steps, questions and goals. You can tick items, add goals, and
+answer a question there. The answer is also sent to the chat that asked it.
+`cfind daemon install` adds a SessionStart hook to each Claude profile and to
+`$CODEX_HOME/hooks.json`. The hook gives a new chat its project's open items.
+Codex asks once to trust the new hook. Codex can write the list from its sandbox
+only when `~/.context-find/dashboard/todos` is in `sandbox_workspace_write.writable_roots`
+in `config.toml`. The lists are saved in `~/.context-find/dashboard/todos`, one
+file for each project, never in the repo.
+
 Metadata, token buckets, parser offsets, recent browser-workspace messages, and
 selected telemetry are saved privately under `~/.context-find/dashboard`.
-Attached images are saved in its `uploads` folder and removed after 30 days.
+Attached images are saved in its `uploads` folder and removed after 7 days. They may use up to 200 MB, and up to 30 can be attached in a minute.
 The collector does not copy full transcripts. Browser agents use the installed
 tools, which can write files and execute commands under their normal permission
 rules. Closing a tab does not stop an agent; use its Stop control.
@@ -157,7 +181,7 @@ cfind [daemon start|stop|status|install] [options]
 
 | option | meaning |
 | --- | --- |
-| `--extra-dir DIR` | also read this Claude config dir, for example `~/.claude-personal`. Repeatable. |
+| `--extra-dir DIR` | also read this Claude config dir, for example `~/.claude-personal`. Repeatable. Saved for later starts of the background service (login, restart); a running service uses new folders after `cfind service stop` and `cfind`. |
 | `--onboard-external` | add an SSH machine interactively |
 | `--list-machines` | show every machine that can be searched, and what it holds |
 | `--port N` | dashboard port (default 4319) |

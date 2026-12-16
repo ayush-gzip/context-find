@@ -244,6 +244,52 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     rmSync(dir, { recursive: true, force: true });
   }
 });
+// Print mode ignores "Claude in Chrome on by default", so cfind gives --chrome
+// when the profile has it on, like a terminal chat.
+test("a Claude chat gets --chrome only when its profile turns Chrome on", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cfind-chrome-")),
+    binary = join(dir, "claude"),
+    prior = process.env.CFIND_CLAUDE_BIN;
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+const send=o=>console.log(JSON.stringify(o));
+require('node:readline').createInterface({input:process.stdin}).on('line',()=>{
+ send({type:'system',subtype:'init',session_id:'s'+Math.random(),model:'haiku'});
+ send({type:'assistant',message:{id:'m'+Math.random(),content:[{type:'text',text:'CHROME='+process.argv.includes('--chrome')}]}});
+ send({type:'result',subtype:'success',result:'done'});
+});`,
+    { mode: 0o700 },
+  );
+  process.env.CFIND_CLAUDE_BIN = binary;
+  const config = join(dir, ".claude"),
+    w = new AgentWorkspace(
+      [{ id: "claude", source: "claude", label: "Claude", path: join(config, "projects") }],
+      join(dir, "data"),
+    );
+  const said = async (on: boolean | null) => {
+    mkdirSync(config, { recursive: true });
+    if (on === null) rmSync(join(config, ".claude.json"), { force: true });
+    else writeFileSync(join(config, ".claude.json"), JSON.stringify({ claudeInChromeDefaultEnabled: on }));
+    const a = await w.create("claude", dir, "hi"),
+      end = Date.now() + 4000;
+    while (!a.messages.some((m) => m.text.startsWith("CHROME="))) {
+      if (Date.now() > end) throw new Error("no reply");
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return a.messages.find((m) => m.text.startsWith("CHROME="))!.text;
+  };
+  try {
+    assert.equal(await said(null), "CHROME=false", "no config file");
+    assert.equal(await said(false), "CHROME=false");
+    assert.equal(await said(true), "CHROME=true");
+  } finally {
+    w.close();
+    if (prior === undefined) delete process.env.CFIND_CLAUDE_BIN;
+    else process.env.CFIND_CLAUDE_BIN = prior;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 test("saved legacy agents and resumed sessions retain manual permissions", async () => {
   const dir = mkdtempSync(join(tmpdir(), "cfind-legacy-mode-")),
     binary = join(dir, "claude"),

@@ -16,7 +16,19 @@ function words(rest: string) {
   // Inside a Codex exec script the command is a JS string, so its quotes are escaped.
   const r = rest.replace(/\\(["'])/g, "$1").trim();
   const quoted = /^(["'])([\s\S]*?)\1/.exec(r);
-  return (quoted ? quoted[2]! : r.split(/[\n;&|"'`]/)[0]!).trim();
+  return (quoted ? quoted[2]! : r.split(/[\n;&|"'`]|\s\d*[<>]/)[0]!).trim();
+}
+
+// Options before the words. Only --extra-dir and --port take a value.
+const OPTION = /^(--(?:extra-dir|port)(?:=|\s+)(?:\\?"[^"]*"|\\?'[^']*'|[^\s;&|]+)|-{1,2}[\w-]+)(?=[\s"'`\\]|$)\s*/;
+
+/** The words after any options; undefined for `--help`, which asks nothing. */
+function afterOptions(rest: string | undefined) {
+  if (rest === undefined) return undefined;
+  let r = rest.trimStart();
+  for (let m; (m = OPTION.exec(r)); r = r.slice(m[0].length))
+    if (/^(-h|--help)$/.test(m[1]!)) return undefined;
+  return r;
 }
 
 /** `full` keeps all of the question as written, for the chat; the ask itself is clipped. */
@@ -31,12 +43,14 @@ function call(verb: string, command: string) {
   let c = command.trim();
   const shell = /^(?:\S*\/)?(?:ba|z)?sh\s+-l?c\s+(["'])([\s\S]*)\1$/.exec(c);
   if (shell) c = shell[2]!.trim();
-  return new RegExp(`^cfind\\s+${verb}\\b([\\s\\S]*)$`).exec(c)?.[1];
+  // `cd <dir> && cfind ask …` is still the call itself.
+  c = c.replace(/^cd\s+(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s*(?:&&|;)\s*/, "");
+  return afterOptions(new RegExp(`^cfind\\s+${verb}\\b([\\s\\S]*)$`).exec(c)?.[1]);
 }
 
 /** The same call in a Codex exec script: `tools.exec_command({cmd:"cfind ask \"…\""})`. */
 function scriptCall(verb: string, script: string) {
-  return new RegExp(`\\bcmd["']?\\s*:\\s*["'\`]\\s*cfind\\s+${verb}\\b([^\\n]*)`).exec(script)?.[1];
+  return afterOptions(new RegExp(`\\bcmd["']?\\s*:\\s*["'\`]\\s*cfind\\s+${verb}\\b([^\\n]*)`).exec(script)?.[1]);
 }
 
 /** The question when a shell command is the `cfind ask` call itself. */

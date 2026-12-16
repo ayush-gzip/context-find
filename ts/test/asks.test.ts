@@ -19,6 +19,17 @@ test("cfind ask calls are found in commands and Codex exec scripts", () => {
   // Only the call itself counts, not a command that mentions it.
   assert.equal(askCommand(`grep -n "cfind ask" src/asks.ts`), undefined);
   assert.equal(askCommand(`echo hi && cfind ask "x"`), undefined);
+  // Help and options are not the question; a cd before the call is still the call.
+  assert.equal(askCommand(`cfind ask --help 2>&1 | head -15`, true), undefined);
+  assert.equal(askCommand(`cfind ask -h`), undefined);
+  assert.equal(askCommand(`cfind ask --extra-dir "$HOME/.claude-personal" "Go?"`), "Go?");
+  assert.equal(askCommand(`cfind ask --extra-dir=/x/y "Go?"`), "Go?");
+  assert.equal(askCommand(`cfind ask "Go?" --extra-dir "$HOME/.claude-personal"`), "Go?");
+  assert.equal(askCommand(`cfind ask Ready to ship 2>&1`, true), "Ready to ship");
+  assert.equal(askCommand(`cd /w/p && cfind ask "Go?"`), "Go?");
+  assert.equal(askCommand(`cd "/w/my p"; cfind ask "Go?"`), "Go?");
+  assert.equal(askCommand(`/bin/zsh -lc 'cd /w && cfind ask "Ship it?"'`), "Ship it?");
+  assert.equal(askScript(`text(await tools.exec_command({cmd:"cfind ask --help"}))`), undefined);
   assert.equal(
     askScript(`text(await tools.exec_command({cmd:"cfind ask \\"Pick A or B?\\""}))`),
     "Pick A or B?",
@@ -207,11 +218,28 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
 });
 
 test("cfind ask exits 0 and says what it did", () => {
-  const r = spawnSync(process.execPath, [join(import.meta.dirname, "..", "dist", "cli.js"), "ask", "Go?"], {
-    encoding: "utf8",
-  });
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /waiting for your answer/);
+  // `cfind ask` also writes the project's todo list: keep it in a temp data dir.
+  const dir = mkdtempSync(join(tmpdir(), "cfind-ask-"));
+  try {
+    const r = spawnSync(process.execPath, [join(import.meta.dirname, "..", "dist", "cli.js"), "ask", "Go?"], {
+      encoding: "utf8",
+      cwd: dir,
+      env: { ...process.env, CFIND_DATA_DIR: join(dir, "data") },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /waiting for your answer[\s\S]*#1 in cfind todo/);
+    // --help prints the usage; it does not mark the chat or add an item.
+    const help = spawnSync(process.execPath, [join(import.meta.dirname, "..", "dist", "cli.js"), "ask", "--help"], {
+      encoding: "utf8",
+      cwd: dir,
+      env: { ...process.env, CFIND_DATA_DIR: join(dir, "data") },
+    });
+    assert.equal(help.status, 0, help.stderr);
+    assert.doesNotMatch(help.stdout, /now shows as waiting|is #\d+ in cfind todo/);
+    assert.match(help.stdout, /cfind daemon/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("cfind title calls are found like cfind ask, and clipped", () => {
@@ -222,6 +250,7 @@ test("cfind title calls are found like cfind ask, and clipped", () => {
   assert.equal(titleCommand(`cfind title "${"long ".repeat(30)}"`)!.length, 60);
   assert.equal(titleCommand(`grep -n "cfind title" src`), undefined);
   assert.equal(titleCommand(`cfind ask "Go?"`), undefined);
+  assert.equal(titleCommand(`cfind title --help`), undefined);
   assert.equal(
     titleScript(`text(await tools.exec_command({cmd:"cfind title \\"Write tests\\""}))`),
     "Write tests",

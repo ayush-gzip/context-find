@@ -21,6 +21,12 @@
     QUOTE = /^\s{0,3}>\s?/,
     DIVIDER = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
 
+  // File paths the daemon found in the text being rendered: [{text, path, line, kind}].
+  let paths = [];
+  const pathOf = (escaped) => paths.find((l) => esc(l.text) === escaped);
+  const pathLink = (inner, l) =>
+    `<a href="#" class="path-link" data-path="${esc(l.path)}" data-kind="${esc(l.kind)}"${l.line ? ` data-line="${Number(l.line)}"` : ""} title="${esc(l.path)}">${inner}</a>`;
+
   // Emphasis and links run on escaped text; code spans and links are swapped
   // for placeholders first so their contents are not formatted again.
   function inline(text) {
@@ -28,7 +34,11 @@
       keep = (html) => `\u0000${saved.push(html) - 1}\u0000`;
     let s = String(text).replace(
       /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)/g,
-      (_, __, code) => keep(`<code>${esc(code.trim())}</code>`),
+      (_, __, code) => {
+        const c = `<code>${esc(code.trim())}</code>`,
+          l = pathOf(esc(code.trim()));
+        return keep(l ? pathLink(c, l) : c);
+      },
     );
     s = esc(s);
     s = s.replace(
@@ -38,7 +48,9 @@
           ? keep(
               `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`,
             )
-          : keep(`<span class="md-link" title="${href}">${label}</span>`),
+          : pathOf(href)
+            ? keep(pathLink(label, pathOf(href)))
+            : keep(`<span class="md-link" title="${href}">${label}</span>`),
     );
     // Stop a bare URL at an escaped quote or bracket, then drop closing punctuation.
     s = s.replace(
@@ -52,6 +64,16 @@
         );
       },
     );
+    // Bare paths, longest first, and not inside a longer word or path.
+    if (paths.length) {
+      const words = [...new Set(paths.map((l) => esc(l.text)))]
+        .sort((a, b) => b.length - a.length)
+        .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+      s = s.replace(
+        new RegExp(`(?<![\\w/~.-])(?:${words.join("|")})(?![\\w/])`, "g"),
+        (m) => keep(pathLink(m, pathOf(m))),
+      );
+    }
     s = s
       .replace(/\*\*(?=\S)([\s\S]*?\S)\*\*/g, "<strong>$1</strong>")
       .replace(/~~(?=\S)([\s\S]*?\S)~~/g, "<del>$1</del>")
@@ -241,13 +263,18 @@
     return html;
   }
 
-  function markdown(text) {
-    return blocks(
-      String(text ?? "")
-        .replace(/\u0000/g, "")
-        .replace(/\r\n?/g, "\n")
-        .split("\n"),
-    );
+  function markdown(text, links) {
+    paths = Array.isArray(links) ? links : [];
+    try {
+      return blocks(
+        String(text ?? "")
+          .replace(/\u0000/g, "")
+          .replace(/\r\n?/g, "\n")
+          .split("\n"),
+      );
+    } finally {
+      paths = [];
+    }
   }
   root.cfindMarkdown = { markdown, esc };
 })(globalThis);

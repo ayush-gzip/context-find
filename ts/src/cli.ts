@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 
@@ -27,7 +27,16 @@ import {
   conversationCounts,
   setExtraConfigDirs,
 } from "./store.ts";
-import { serviceCommand } from "./service.ts";
+import { saveExtraDirs, savedExtraDirs, serviceCommand } from "./service.ts";
+import {
+  addItem,
+  currentChat,
+  listText,
+  projectRoot,
+  readList,
+  setItem,
+} from "./todo.ts";
+import { runAgyHook } from "./agyhook.ts";
 import { serveWeb } from "./web.ts";
 import * as banner from "./banner.ts";
 
@@ -41,6 +50,9 @@ search, read and talk to them.
   cfind daemon [start|stop|status|install]  manage the dashboard service
   cfind ask "QUESTION"                     for agents: mark this chat as waiting for your answer
   cfind title "WHAT YOU ARE DOING"         for agents: name this chat on the dashboard
+  cfind hook agy                           run by Antigravity for each chat event (reads JSON on stdin)
+  cfind todo [add "GOAL" | ask "QUESTION" | step "STEP" | done N | answer N "TEXT" | drop N]
+                                           for agents: this project's goals and open questions
 
   --onboard-external  add a machine to ~/.context-find/hosts, interactively
   --list-machines     show every machine this can index, and what it holds
@@ -80,7 +92,7 @@ async function printMachineTable(hosts: string[]): Promise<number> {
     }),
   );
 
-  const heads = ["MACHINE", "CLAUDE", "CODEX", "TOTAL", "LAST USED", "STATUS"];
+  const heads = ["MACHINE", "CLAUDE", "CODEX", "AGY", "TOTAL", "LAST USED", "STATUS"];
   const body: string[][] = [];
   const notes: [string, string][] = [];
 
@@ -92,7 +104,7 @@ async function printMachineTable(hosts: string[]): Promise<number> {
   const widths = heads.map((_, i) =>
     Math.max(...[heads, ...body].map((row) => row[i]!.length)),
   );
-  const right = new Set([1, 2, 3]);
+  const right = new Set([1, 2, 3, 4]);
 
   const line = (left: string, mid: string, end: string) =>
     left + widths.map((w) => "─".repeat(w + 2)).join(mid) + end;
@@ -179,6 +191,85 @@ async function onboardExternalHost(): Promise<number> {
   }
 }
 
+/** `cfind todo`: list, add, close or answer items on this project's list. */
+async function todoCommand(args: string[], hook: boolean): Promise<number> {
+  if (hook) {
+    // SessionStart hook for Claude Code and Codex: the open items go into the
+    // new chat's context. It never fails the session start.
+    try {
+      let cwd = process.cwd(),
+        sid: string | undefined;
+      if (!process.stdin.isTTY) {
+        let input = "";
+        for await (const chunk of process.stdin) input += chunk;
+        const given = JSON.parse(input || "{}");
+        if (typeof given.cwd === "string" && given.cwd) cwd = given.cwd;
+        // A resumed chat also gets its own open steps.
+        if (typeof given.session_id === "string") sid = given.session_id;
+      }
+      const list = readList(projectRoot(cwd)),
+        text = listText(list, sid);
+      if (!text.startsWith("cfind todo: nothing open"))
+        printTerminalText(
+          JSON.stringify({
+            hookSpecificOutput: {
+              hookEventName: "SessionStart",
+              additionalContext: text,
+            },
+          }),
+        );
+    } catch {}
+    return 0;
+  }
+  const [verb, ...rest] = args,
+    root = projectRoot(process.cwd()),
+    text = rest.slice(verb === "answer" ? 1 : 0).join(" ").trim();
+  if (verb === undefined || verb === "list") {
+    printTerminalText(listText(readList(root), currentChat()?.sid));
+    return 0;
+  }
+  if (verb === "add" || verb === "ask" || verb === "step") {
+    const kind = verb === "ask" ? "question" : verb === "step" ? "step" : "goal";
+    let result;
+    try {
+      result = addItem(root, kind, text, currentChat());
+    } catch (error) {
+      printTerminalError(`cfind todo: ${(error as Error).message}`);
+      return 1;
+    }
+    const { item, added } = result;
+    printTerminalText(`cfind todo: ${added ? "added" : "already listed as"} #${item.id}.`);
+    return 0;
+  }
+  const id = Number(String(rest[0] ?? "").replace(/^#/, ""));
+  if (["done", "drop", "answer", "reopen"].includes(verb) && Number.isInteger(id) && id > 0) {
+    if (verb === "answer" && !text) {
+      printTerminalError('Usage: cfind todo answer N "ANSWER"');
+      return 1;
+    }
+    try {
+      const item = setItem(
+        root,
+        id,
+        verb === "drop"
+          ? "drop"
+          : verb === "answer"
+            ? { status: "answered", answer: text }
+            : { status: verb === "done" ? "done" : "open" },
+      );
+      printTerminalText(`cfind todo: #${item.id} ${verb === "drop" ? "removed" : verb === "answer" ? "answered" : verb === "done" ? "done" : "open again"}.`);
+      return 0;
+    } catch (error) {
+      printTerminalError(`cfind todo: ${(error as Error).message}`);
+      return 1;
+    }
+  }
+  printTerminalError(
+    'Usage: cfind todo [add "GOAL" | ask "QUESTION" | step "STEP" | done N | answer N "ANSWER" | reopen N | drop N]',
+  );
+  return 1;
+}
+
 export async function main(argv = process.argv.slice(2)): Promise<number> {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -192,18 +283,34 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       // Ignored: LaunchAgents written by earlier versions run `service run --local`.
       // The service now always reads the hosts file, as `cfind web` did.
       local: { type: "boolean", default: false },
+      hook: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
   });
 
   // An agent runs this as its last step when it needs the user. The dashboard
   // finds the call in the transcript, so there is nothing to do here.
-  if (positionals[0] === "ask") {
+  if (positionals[0] === "ask" && !values.help) {
     printTerminalText("cfind: this chat now shows as waiting for your answer.");
+    // The question also goes on the project's list, so it is not lost when the chat moves on.
+    const question = positionals.slice(1).join(" ").trim();
+    if (question)
+      try {
+        const { item } = addItem(projectRoot(process.cwd()), "question", question, currentChat());
+        printTerminalText(`cfind: it is #${item.id} in cfind todo.`);
+      } catch (error) {
+        printTerminalError(`cfind: could not add it to cfind todo: ${(error as Error).message}`);
+      }
     return 0;
   }
+  // Antigravity runs this for each event of a terminal chat (see agyhook.ts).
+  if (positionals[0] === "hook" && positionals[1] === "agy") {
+    runAgyHook();
+    return 0;
+  }
+  if (positionals[0] === "todo") return todoCommand(positionals.slice(1), values.hook);
   // The same for the chat's title.
-  if (positionals[0] === "title") {
+  if (positionals[0] === "title" && !values.help) {
     const title = positionals.slice(1).join(" ").trim();
     if (!title) {
       printTerminalError('Usage: cfind title "WHAT YOU ARE DOING"');
@@ -255,13 +362,20 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     );
     return 1;
   }
+  const verb = action ?? (command === "daemon" ? "start" : "status");
+  // Given folders replace the saved ones; with none given, the saved ones stay.
+  if (values["extra-dir"].length && (verb === "start" || verb === "install"))
+    saveExtraDirs(values["extra-dir"]);
   setExtraConfigDirs([
-    ...values["extra-dir"],
-    join(homedir(), ".claude-personal"),
+    ...new Set([
+      ...values["extra-dir"].map((d) => resolve(d)),
+      ...savedExtraDirs(),
+      join(homedir(), ".claude-personal"),
+    ]),
   ]);
   const port = Number(values.port) || 4319;
   return serviceCommand(
-    action ?? (command === "daemon" ? "start" : "status"),
+    verb,
     port,
     () => serveWeb(readHosts(), port, true),
   );

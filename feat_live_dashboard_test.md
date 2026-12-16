@@ -1,5 +1,89 @@
 # Live dashboard and session chat: test record
 
+## 2026-11-06: security audit fixes
+
+Source: the Codex audit `~/Documents/cfind-security-latency-audit-2026-11-05.md`
+(S1-S5 and the Codex review threads). Tests: `ts/test/devices.test.ts` (A1-A3) and
+`ts/test/monitor.test.ts` (review threads). `npm test`: 138/138 pass.
+
+| # | Case | Expect | Result |
+|---|---|---|---|
+| A1 | Page `/` and `?t=` Mac token | only for a request from the Mac: local Host and no `X-Forwarded-For`, `X-Forwarded-Host` or `Forwarded` | Pass. Tailnet Host, or a local Host with any forwarding header: page 403 without the token; `?t=` gets 403 on `/api/devices` and `/api/workspace`. A phone token through the proxy still gets 200 |
+| A1b | Tailscale Serve headers | the proxy marks every request | Checked in Tailscale source (`ipn/ipnlocal/serve.go`): it keeps the incoming Host and always sets `X-Forwarded-Host` (and `X-Forwarded-For`). So a spoofed local Host through the proxy still fails |
+| A2 | Request target that is not a URL (`GET http://a:b/`) | 400, daemon keeps running | Pass. Any other error in a request gives 500 (or closes a started stream); it no longer stops the process |
+| A3 | Remove a phone with open streams | its event and chat streams end at once; other phones keep theirs | Pass. Streams keep their device id; removal from the Mac or by the phone ends them. Each 15 s heartbeat also ends streams of devices that left `devices.json` some other way |
+| A4 | Sign-in output to phones | no `logins` in phone snapshots, deltas or `/api/workspace` | Pass. The Mac stream gets a test sign-in marker; the phone stream gets the next change without it |
+| A5 | Framing | `X-Frame-Options: DENY`, CSP `frame-ancestors 'none'` on every response | Pass. No script CSP yet: the page has an inline token and styles |
+| A6 | Codex review ("guardian") threads | nested under their chat, not a top-level row | Pass. Codex 0.166 writes `parent_thread_id` at the top of `session_meta`; the monitor now reads it as well as `source.subagent.thread_spawn.parent_thread_id` |
+| A7 | Live daemon after `launchctl kickstart -k` | same results on port 4319 | Pass: page local 200, tailnet Host 403, forwarded 403, Mac token with tailnet Host 403, bad target 400 and the daemon still answers |
+| A8 | Page script policy (S5, second pass) | `/` sends `script-src 'self' 'nonce-<per response>'`, the inline token script has that nonce; other responses keep `frame-ancestors 'none'` | Pass (`devices.test.ts` A1). Styles allow `'unsafe-inline'`: the markup has style attributes |
+| A9 | Saved `--extra-dir` (P6) | a daemon started without arguments, as launchd does, still reads the store | Pass (`config_dirs.test.ts` P6): `<dataDir>/config.json` (0600) keeps only folders that exist; given folders replace the saved ones; launchd gets `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `CFIND_DATA_DIR` and nothing else from the environment |
+| A10 | Upload limits | 200 MB of kept images, 30 a minute; README said 30 days, code keeps 7 | Pass (`uploads.test.ts`). README now says 7 days and the limits |
+| A11 | Device file and dashboard files | no read per request | Devices: read again only when the file's mtime, size or inode changes (a stat per check); a removal still applies at once (A3). Dashboard files: kept in memory, a stat notices a new build |
+| A12 | Terminal view polling | no blocking process calls | `capturePane` (and `answerMenu`) run `ps`/`tmux` without blocking; one `ps -A` replaces up to 20 `ps` calls; no tmux call before the process is confirmed. `live.test.ts`, `zoom.test.ts` pass. Other terminal actions (send, keys) still use the blocking calls; they run once per user action |
+| A13 | Metrics save | measure first | 13.4 MB: stringify 21 ms + write 11 ms, at most once a minute. Left as is |
+| A14 | Installer | exact dependency versions | `install.sh` runs `npm ci`. It still installs the latest `main`; a pinned release needs a tag process |
+
+The Mac token was rotated after the fix (old `~/.context-find/dashboard/token`
+removed, the daemon made a new one). The Mac app reads `service.json` again on
+reconnect. An open browser tab needs a new link from `cfind`.
+
+Not done: the request through the real Tailscale proxy (this shell cannot reach the
+tailnet name) and S7 (Hardened Runtime and notarization need `project.pbxproj`
+changes and an Apple Developer ID). S6 is in `cfind-apple/feat_mac_app_test.md`,
+P1-P4 in `feat_search_speed_test.md`, Codex open chats in
+`feat_codex_live_record_test.md`.
+
+## 2026-11-06: render batching (audit P5)
+
+Change: `ts/src/dashboard/dashboard.js`. A workspace event only sets a flag; one
+`requestAnimationFrame` draws. The draw updates the agent cards that changed (board
+lanes and the overview "Active agents" grid) through `patch()`, redraws the whole
+page only when the overview cost changed, and skips Sessions and Connections. A
+chat redraws only when the viewed agent's object changed. `md()` caches HTML by
+message text (400 entries). The cards got `data-key` on their wrapper div.
+
+Test: `ts/test/dashboard_render.test.ts` (headless Chrome through the `playwright-core`
+dev dependency in `ts/`, skipped without Chrome): 50 deltas in one task give 0 full renders on the board;
+other cards and an unfolded subagent `<details>` keep their nodes; 20 agent deltas on
+Sessions give 0 renders; 30 deltas with a chat open give 1 `renderChat` and 1 Markdown
+parse.
+
+Benchmark (not in the suite): made-up agents (messages with code, lists, a table)
+pushed through the real `EventSource` of a throwaway demo daemon
+(`demo/video/harness.mjs`, removed with the demo video on 2026-11-07; it is in git
+history at 83882d9), headless Chrome, a token every 16 ms for 5 s. Numbers are
+main-thread CDP `TaskDuration` / `ScriptDuration` / `LayoutDuration` in ms over the 5 s,
+before (old script) -> after:
+
+| Case | Task | Script | Layout | Full renders | renderChat |
+|---|---|---|---|---|---|
+| Sessions page, 40 agents, 1 streams | 919 -> 366 | 194 -> 96 | 280 -> 55 | 313 -> 1 | 312 -> 0 |
+| Agents board, 80 cards, 1 streams | 2112 -> 588 | 547 -> 191 | 475 -> 60 | 313 -> 1 | 312 -> 0 |
+| Overview, 40 agents, 1 streams | 1843 -> 517 | 441 -> 126 | 463 -> 58 | 313 -> 1 | 312 -> 0 |
+| Chat open (150 messages), 1 streams | 1631 -> 931 | 348 -> 205 | 362 -> 130 | 312 -> 0 | 312 -> 298 |
+| Board, 80 cards, 4 agents stream | 4981 -> 741 | 1701 -> 223 | 1599 -> 73 | 1137 -> 0 | 1136 -> 0 |
+| Chat open, 4 agents stream | 3132 -> 1025 | 781 -> 229 | 878 -> 143 | 1248 -> 1 | 1248 -> 299 |
+
+Frame times stayed at 16.5-18 ms p50/p95 and there were no long tasks (over 50 ms)
+before or after on this fast machine, so the gain shows in CPU time (battery, slow
+machines), not in dropped frames. The "full renders" 1 is the navigation itself. The
+4-agent rows send 4 deltas per 16 ms; before, each ran a full draw.
+
+Known: the first change after a full draw replaces every card once (cards from
+`render()` have no cached markup); later changes touch only the changed cards.
+`agentCard()` markup is still built for every card on each frame (string work, about
+80 per frame on the 80-card board); only the DOM is patched.
+
+Rerun: start a throwaway daemon on a temp `CFIND_DATA_DIR` (the old harness is in git
+history: `git show 83882d9:demo/video/harness.mjs`),
+drive Chrome with Playwright, wrap `EventSource` in an init script to dispatch
+`workspace` and `workspace-delta` events, and read `Performance.getMetrics` around a
+5 s stream. Check by hand: click, Enter and Tab on a card and a subagent row; unfold a
+subagent list, wait for a delta, it stays open; scroll the board sideways while an agent
+streams; select text in an old chat message while a reply streams (it stays); find in
+chat (Cmd+F in the chat) during a stream.
+
 ## 2026-10-28: auto mode, model labels, portrait scrolling and profile filters
 
 - New Claude agents persist `permissionMode: auto`. Saved agents without that field
@@ -194,6 +278,7 @@ isolated profile). Working folder: the session scratchpad `probe-cwd`.
 | E90 | Visible Apple redesign (approved from a prototype injected in headless Chrome): page #f5f5f7 / black, cards without outlines (radius 14, `--card-shadow`; hover and active as rings), large page title 28px bold with the bar title fading in from 30 to 70 px of scroll, section titles 17px, panel titles 15px, big numbers in `ui-rounded`, sidebar selection tinted blue, Messages-style bubbles (blue with white text for you, grey for the agent, radius 18 with a 6px corner; links, inline code and code blocks stay readable), composer radius 22 with a blue send button, buttons and fields radius 8. Dark: surface #1c1c1e, fields #2c2c2e. npm test 129/129. Screenshots light/dark: overview at top and scrolled, board, chat, palette; earlier checks (press, palette, scroll edges, drawer exit) still pass. | Pass |
 | E91 | Terminal view typing: Backspace (BSpace), Delete (DC), Home, End are named keys; any other single character (A, 0, #, ;, unicode) goes as text through a tmux paste buffer without -p (send-keys -l drops a trailing `;`: real tmux test sent `a;` as `a`; paste buffer kept `a;`, `;`, `b\;`, `-n x`, `#{pane_id} $HOME`). Control characters stripped, 1-1000 characters, same process check. Web: one request at a time, adjacent text merged (typed `Ab0#;` with a slow stubbed server: `A`, then `b0#;`, then BSpace, DC, `x` in order); ⌘/Ctrl/Option combos stay with the page. Unit test with fake tmux in `test/live.test.ts`. Not covered: Option-typed symbols (ignored like before). | Pass |
 | E92 | Search speed: the daemon keeps each transcript's searchable text and header in memory, keyed by path with size and mtime, and reads a file again only when it changes (store.test "search reads a transcript again only when it changes"). Cache keys for removed files are dropped on each full search. `warmSearch` fills the cache one file per event-loop turn when the daemon starts. Transcripts are read line by line in 1 MB pieces (`eachEntry`), never whole: lines crossing pieces, 3-byte characters split across pieces, a 3 MB line, empty, bad and non-object lines, with and without a final newline (store.test "transcript lines are read the same when they cross 1 MB pieces"). Real data: old and new readers give identical entries on all 252 local transcripts (largest 342 MB). Measured with the live daemon (`searchtime.cjs`): search 5.3-7.4 s before, 0.39-0.51 s after (the rest is the remote Mac Mini, about 0.47 s). Daemon RSS: 300-340 MB before, 721-731 MB with the cache and whole-file reads, 390-450 MB with line reads. Re-run: `cd ts && npm test`, restart the daemon, time a query twice, watch `ps -o rss= -p <pid>` for 3 minutes | Pass |
+| E93 | Answer cards for terminal chats (2026-11-05, Linear STUB-131). A Claude chat in tmux that asks one single-choice question (AskUserQuestion) shows the same "Claude is asking" card as a dashboard agent; a pick presses the option's number in its pane. Probe first (Claude 2.1.318, personal profile, scratch `tmux -L cfind-probe`, scratch folder, `--settings` hooks): PreToolUse has `tool_name`, `tool_input.questions`, `tool_use_id`; PermissionRequest fires next with the same `tool_input` but no `tool_use_id`, so the card id is a hash of the kept questions; live record `status: "waiting"`, `tmux: "probe:@0.%0"`; the menu is `❯ 1. Red / 2. Blue / 3. Type something. / 4. Chat about this`, and the number key alone picks and sends (reply `ANSWER=Blue`). New in a fresh folder: the trust question starts on "No, exit", so Enter alone quits. Code: `recordSignal` keeps `choices` (header, question, multiSelect, option labels and descriptions, cut to fixed sizes) and sets state waiting; the next hook event replaces it. Monitor sets `choices` only on an open tmux session in state waiting. Action `live-answer {profile, sid, option}` takes the question and label from the monitor (not the page) and `answerMenu` presses the number only when the status is waiting, the process and pane check pass, and the flattened pane screen shows the question and `N. label`. Skip presses Esc. No typed answer in the card ("To type one, open the terminal view"); multi-select, several questions or more than 9 options keep the terminal view. The header terminal button swaps card and pane. Tests: collector (Pre and PermissionRequest give one id, PostToolUse and other tools clear), monitor (choices only for waiting + tmux), live (wrapped question still matches, wrong question or label, option out of range, idle, start-time mismatch, no pane: no keys). `npm test` 134/134, typecheck clean. Live end to end on a scratch server (own data dir, `CFIND_TMUX_BIN` = probe wrapper, Codex home scratch) with own headless Chrome: card "Which size?" with Small and Large, no typed-answer box, hint shown, terminal button shows the pane and back; click Large → one `live-answer` call with option 1 → pane `ANSWER=Large`, card gone; Skip → menu closed, reply SKIPPED; multi-select → no card, terminal view; no page errors. Default tmux server unchanged (`tmux ls` hash before and after). Not done: iPhone app, chats outside tmux, the user's own daemon (needs `npm run build` and a restart) | Pass |
 | E7 | before the fix: Claude print mode without `--permission-prompt-tool stdio` | Write denied with no prompt. This was the old browser adapter behavior |
 
 Personal Claude profile inference was not tested; it reported "out of usage credits"
@@ -303,3 +388,273 @@ Chrome, appends lines and times when the chat shows them), `bytes.mjs`, `deltas.
    code copy, tool expand, and find.
 4. Run E1 to E3 with the default Claude profile and E6 with Codex. Each costs one short turn.
 5. Check desktop and mobile widths in light and dark.
+
+## 2026-11-07: usage card for an account with only a weekly limit
+
+Bug: the Default profile card said "Not available, Waiting for session telemetry" while
+its status line was reporting every few minutes. Cause: since 2026-11-01 Claude Code's
+status line input for that account has `rate_limits.seven_day` but no `five_hour`
+(signals: 14 of 22 Default status lines have no `five_hour`, and every one since
+11-01; the Personal account still sends both). The card waited for a 5-hour window
+that never comes.
+
+Fix (`dashboard.js` `quotaCards`, and the iPhone Usage tab): when telemetry exists, has no `session`, and has a
+valid `week`, the headline is the weekly remaining with "Weekly remaining" (no 5-hour
+row; the iPhone hides its Session row) and the weekly reset time. It is decided on each new status line, so an account that reports both again shows both again.
+
+Live check (own headless Chrome, read only): Default card "72% | Weekly remaining · no
+5-hour limit reported | 5d 2h to reset"; Personal card unchanged (session 77%, weekly
+97%); Codex card unchanged ("Waiting for session telemetry", data 19 h old, so its
+5-hour window has ended). No console errors.
+
+Check the signals again with:
+`jq -r 'select(.kind=="statusline") | [.updatedAt, .profile, .sessionId[0:8], (.rate_limits.five_hour|tostring)] | @tsv' ~/.context-find/dashboard/signals/*.json | sort -rn | head`
+
+## 2026-11-07: outbox for busy terminal chats (STUB-137), server
+
+Rule: a message for a Claude tmux chat that is not idle is held in `<dataDir>/outbox.json`
+(0600, only the daemon writes it). It can be edited or unsent until the reply ends. When the
+chat has been idle for 1 s, all held messages go in as one message (joined by a blank line).
+A failed try waits 10 s. `outbox-send-now` types it at once and presses Ctrl+X Ctrl+S.
+On restart, an item cut off while being typed comes back as `unsure` and is not resent
+by itself.
+
+Tests (`ts/test/outbox.test.ts`; O2 uses a scratch `tmux -L` server and a fake
+`<data>/live/s1.json` record, with `cat` in the pane standing in for Claude):
+| Case | Expected | Actual |
+| --- | --- | --- |
+| O1 restart with a held item and an item being sent | held stays held; sending becomes unsure | pass |
+| O1 unsend while sending | refused | pass |
+| O2 two sends while busy | both queued, nothing typed for 1.5 s | pass |
+| O2 edit one, unsend the other, add a third | queue = edited + third, on disk | pass |
+| O2 status becomes idle | one paste with both, typed once, queue empty | pass |
+| O2 idle with empty queue | typed at once, no queue | pass |
+| O2 Send now while busy | typed at once, removed from the queue | pass |
+
+Re-run: `cd ts && npm run build && node --loader ./test/typescript-loader.mjs --test test/outbox.test.ts`
+
+## Held messages in the chat view (STUB-137): ts/test/dashboard_outbox.test.ts
+
+Real dashboard page in its own headless Chrome (playwright-core), temp CFIND_DATA_DIR. Outbox events are injected into the page's event stream and POSTs to /api/agent are caught in the browser, so no tmux pane or real daemon is touched (the daemon side is in outbox.test.ts).
+- bubbles and notes for held, sending, unsure (with error line) and a closed chat (Copy and Unsend)
+- Edit is inline; an outbox update during the edit keeps the text; Shift+Enter adds a line; Enter posts outbox-edit; Esc cancels and keeps the chat open
+- Unsend posts outbox-unsend and removes the bubble; Send now and Send again post outbox-send-now
+- "4 waiting" chip on the Sessions row and the Agents card
+- no console or CSP errors
+
+Re-run: `cd ts && npm run build && node --loader ./test/typescript-loader.mjs --test test/dashboard_outbox.test.ts` (CFIND_TODO_SHOT=/path/x.png saves a screenshot).
+Not covered: the live-send `queued` branch against a real daemon (the composer drops its local bubble when `queued` is returned).
+
+## 2026-11-07: outbox end to end (STUB-137), page + scratch daemon + scratch tmux
+
+What: the real dashboard page in headless Chrome against a scratch daemon and a scratch tmux chat. This covers the `live-send` -> `queued` path that `dashboard_outbox.test.ts` only fakes.
+
+Setup:
+- Scratch daemon and chat: `cfind-apple/tools/phone-harness.mjs` (own HOME, data dir, port and `tmux -L cfind-phone-<pid>` socket). Start it from `ts/` with `node --loader ./test/typescript-loader.mjs <harness> $PWD`, with TMUX and TMUX_PANE unset. It prints `{base, token, sid}` and reads `state running|idle`, `screen` on stdin.
+- Put the fake chat at its prompt first: `tmux -L cfind-phone-<pid> send-keys -t harness Escape` (it starts in a menu that drops typed text).
+- Browser: `playwright-core` with `channel: "chrome"`, open `<base>/?t=<token>#sessions`, then `openSession(...)` for the sid. `S` is a global binding, not `window.S`.
+
+| Case | Expected | Actual |
+| --- | --- | --- |
+| Busy chat, type 2 messages in the composer | 2 dashed bubbles, "Waiting until Claude finishes" | Pass |
+| Edit one (Enter saves), Unsend the other | Text changes; other bubble goes | Pass |
+| Wait 1.5 s while busy | Nothing on the pane | Pass |
+| `state idle` | Bubble goes; pane shows `Got: final text` once; unsent and old text never | Pass |
+| Busy again, type one, click Send now | Pane shows `Got: urgent one` and `Sent now` (Ctrl+X Ctrl+S) | Pass |
+
+After the run: no `cfind-phone-*` socket left in `/tmp/tmux-<uid>/`. The user's daemon was restarted with `launchctl kickstart -k` after `npm run build`; `npm test` 164/164.
+
+## 2026-11-09: ! commands as Shell rows, titles, and non-blocking tmux
+
+What changed:
+- `conversation.ts`: a `! command` in a Claude transcript (`<bash-input>` turn, then `<bash-stdout>/<bash-stderr>` turn, or one turn from the dashboard with `&lt; &gt; &amp;` escaped) is one "Shell" tool row: text `! <command>`, output under it, Failed when only stderr. Output with no open row gets its own row. Web and iPhone draw it like a dashboard agent's ! row.
+- `store.ts` + `store.py` (parity): a session that starts with a ! command is titled `! <command>`; a leading `<bash-stdout>` turn is skipped.
+- `live.ts`: every tmux, ps and lsof call that acts on a live pane is async (`execFile`, 3 s timeout; `queueCodex` 15 s). `sendToPane`, `sendKey`, `typeText`, `zoomPane`, `answerMenu`, `stopPane`, `codexHolder`, `queueCodex` return promises; `web.ts` awaits them. Only `startInTmux` and `procStart` stay sync. `ancestors` reads one `ps -A` table, not one `ps` per parent.
+
+| Test | Expected | Actual |
+| --- | --- | --- |
+| `conversation.test.ts` "a ! command shows as one Shell row" | 4 Shell rows (2-turn, stderr only = error, escaped 1-turn, orphan output); no `<bash-` text | Pass |
+| `golden.test.ts` "starts with a ! command" | TS and Python headers equal; title `! aws ec2 delete-volume …` | Pass |
+| `live.test.ts` "a slow tmux does not stop the daemon" | fake tmux sleeps 1 s on paste-buffer; a 50 ms timer ticks ≥10 times during `sendToPane` | Pass |
+| live, send-now, zoom, outbox tests after the async change | unchanged behavior | Pass |
+| Real transcript from the user's screenshot (`readConversation`) | `! aws ec2 delete-volume …` row with output `DELETED`, 0 raw tags | Pass |
+| Look: scratch daemon + headless Chrome, light and dark | Shell rows with Done / Failed | Pass |
+
+`npm test`: 167/167. Daemon restarted after `npm run build`.
+
+Rerun before you change this area: `node --loader ./test/typescript-loader.mjs --test test/conversation.test.ts test/golden.test.ts test/live.test.ts test/send_now.test.ts test/zoom.test.ts test/outbox.test.ts`.
+
+## 2026-11-10: the page reloads itself after a dashboard build (Linear STUB-139)
+
+**Why:** an open page kept its old code until a reload by hand. A fix was built at 15:25, and the bug showed again at 15:29.
+
+**How it works:**
+
+* **Build name:** the daemon names the build with the newest file time in the served `dashboard/` folder.
+  * `index.html` gets it as `window.CFIND_VERSION`.
+  * Each Mac `/api/events` stream gets it as a `version` event when it connects.
+* **New build:** a 2 s check sends a new name to the Mac streams when it holds for 2 checks, so a half-copied build is not used. Phone streams never get the event.
+* **Reload:** the page reloads only when nothing can be lost:
+  * The window is hidden, or there was no key, click or scroll for 20 s.
+  * No text in a visible field other than the message box, no message edit open, and no image attached.
+  * At most one reload a minute.
+* **Restore:** before the reload, the page saves the open chat and all drafts in `sessionStorage`. After the next full `workspace` event, it opens the chat again through `reopenChat` (shared with back and forward) and puts the drafts back.
+
+| # | Case | Expect | Result |
+|---|---|---|---|
+| V1 | `/` | `CFIND_VERSION` is the build name, and the first stream event matches it, so the page does not reload | pass (`test/dashboard_reload.test.ts`) |
+| V2 | New build while in use, or with an image attached, or with text in another field | no reload | pass |
+| V3 | New build, idle, a chat open with a draft | reloads, the same chat opens, and the draft is back | pass |
+| V4 | A second new build within a minute | waits | pass |
+| V5 | Phone stream | no `version` event, and the Mac stream has one | pass (`test/devices.test.ts` A3/A4) |
+| V6 | Real daemon after restart, then `npm run build` | page name = stream name, and a newer name arrives 4.0 s after the build starts | pass (`scratchpad/version-check.mjs`; the token is read from `service.json` and never printed) |
+
+**Not covered:**
+
+* The real Mac app window. A page opened before this change has no listener, so it needs one reload by hand.
+* The page tests send the `version` event into the page and do not change the served files. A change to the served files would also reach dashboard tests that run at the same time.
+
+**Re-run:** `test/dashboard_reload.test.ts`, `test/devices.test.ts`, and `scratchpad/version-check.mjs` against the live daemon.
+
+## 2026-11-11: cfind Claude chats get Claude in Chrome
+
+Problem: a chat started from cfind runs `claude -p --input-format stream-json`. Print mode ignores the profile's `claudeInChromeDefaultEnabled`, so the `mcp__claude-in-chrome__*` tools never loaded. `/chrome` does not exist in print mode.
+
+Fix: `ts/src/agents.ts` gives `--chrome` when the profile's `.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json`, or `~/.claude.json` for the default profile) has `claudeInChromeDefaultEnabled: true`. Only that key is read.
+
+| # | Case | Result |
+|---|------|--------|
+| C1 | Real CLI 2.1.322, personal profile, `claude -p --input-format stream-json ... --no-session-persistence --model haiku`, no flag | init: 0 chrome tools |
+| C2 | Same with `--chrome` | init: 20 `mcp__claude-in-chrome__*` tools, server `claude-in-chrome` connected |
+| C3 | `agents.test.ts` fake claude: no `.claude.json`, setting false, setting true | `--chrome` only for true |
+| C4 | Full suite | 187 pass |
+
+Note: a chat already running keeps its old process. It gets the tools when cfind starts it again (daemon restart, sleep, or resume).
+
+## 2026-11-19: `cfind ask --help` bubble, and the "Open: #N" line
+
+- Bug: `cfind ask --help 2>&1 | head -15` showed a bubble `--help 2>` in the chat. `asks.ts` read the words after `cfind ask` as the question.
+- Fix: `asks.ts` skips options (`--extra-dir X`, `--port X`, flags), treats `-h`/`--help` as no ask, stops an unquoted question at a redirect (`2>&1`), and accepts `cd <dir> && cfind ask ...` as the call. `cli.ts`: `cfind ask --help` and `cfind title --help` print the usage, not "waiting for your answer".
+- Tests (`asks.test.ts`): help, `-h`, options before and after the question, redirect, `cd` prefix, quoted `cd` folder, `zsh -lc` with `cd`, Codex script with `--help`; CLI `ask --help` prints usage and adds no item. Real transcript that showed the bubble: 0 stray bubbles after the fix.
+- "Open: #N in cfind todo" at the end of every reply came from the user's own CLAUDE.md / AGENTS.md rule, not from cfind. The rule now says not to list open items (they show in the dashboard and on the phone). Changed in `~/.claude/CLAUDE.md`, `~/.claude-personal/CLAUDE.md`, `~/.codex/AGENTS.md`.
+
+## 2026-11-19: clickable file paths, previews, tool images (Linear STUB-140)
+
+What: the daemon finds file paths in Claude and Codex messages (`ts/src/paths.ts`) and adds `links` to each message. The page and the iPhone app make them clickable. `/api/file` reads a linked file (image or text, never HTML as HTML). `/api/preview` gives a 10-minute key for an HTML page and its folder, served at `/preview/<key>/...` in a sandbox (opaque origin, no token in the URL). Images in tool results (Read of a PNG, Playwright/Chrome screenshots, Codex MCP images) show under the tool row.
+
+Run: `cd ts && npm test` (194 pass). Focused: `node --loader ./test/typescript-loader.mjs --test test/paths.test.ts test/markdown.test.ts test/dashboard_files.test.ts`.
+
+| # | Case | Expect | Result |
+|---|------|--------|--------|
+| P1 | `` `src/a.ts:12` ``, `~/proj/notes.md`, absolute PNG path, `src/` | links, line 12, kinds file/image/dir | pass |
+| P2 | `[the page](site/index.html)`, `[a.ts](src/a.ts#L3)` | href links, line 3 | pass |
+| P3 | `/api/upload`, `and/or`, `e.g.`, missing file, `https://.../a.ts` | no link | pass |
+| P4 | path inside a fenced block | no link | pass |
+| P5 | relative path, chat folder unknown | no link | pass |
+| G1 | `/api/file` for a file no chat named | 403 | pass |
+| G2 | `.env`, `~/.ssh/id_ed25519`, symlink to the key, `/etc/hosts` | not a link, 403 | pass |
+| G3 | binary, over 2 MB text, folder | 415, 413, 415 | pass |
+| G4 | HTML via `/api/file` | text/plain | pass |
+| G5 | preview key: own folder ok, `../` 404, unknown key 404, idle 10 min 404, use keeps it | as expected | pass (mocked clock) |
+| G6 | preview page: CSP `sandbox allow-scripts allow-forms; frame-ancestors 'self'`, no x-frame-options, `origin` is `null`, token not in URL | as expected | pass (Chrome) |
+| G7 | `/api/file` without the token | 403 | pass |
+| D1 | page: click `a.ts:12` | panel, line 12 marked | pass (Chrome) |
+| D2 | page: image link, HTML link | image loads; page in iframe with its CSS | pass (Chrome) |
+| D3 | page as Mac app (fake bridge): text file click | posts `open:<path>`, no panel | pass |
+| D4 | page as Mac app: image, Show in Finder | panel, posts `reveal:<path>` | pass |
+| I1 | transcript tool result with an image | `images` data URL on the tool row | pass |
+| I2 | live Claude tool result with an image | saved as an upload id, text kept | pass |
+| I3 | live Codex `mcpToolCall` with an image | upload id; no base64 in the output text | pass |
+| I4 | page: screenshot under a tool row | click opens the viewer, row stays closed | pass (Chrome) |
+
+Limits: the path must be under home, `/private/tmp` or `/private/var/folders`; `Library`, `.git`, keys, `.env*`, credentials and cfind's own files are never links. Agent tool images have their own 30/minute limit, share the 200 MB upload budget, max 4 per result.
+
+Swift side (cfind-apple) is recorded in `feat_iphone_app_test.md` and `feat_mac_app_test.md`. The Mac "Open" also shows the file in Finder when its default app runs files (Terminal, iTerm, kitty, Ghostty, Python Launcher, Script Editor, Automator, Installer, Shortcuts).
+
+Not tested: the Mac app and the iPhone app against the real daemon (they need a rebuild); remote-host chats (paths are on the other machine, so they do not resolve here).
+
+## 2026-11-19: STUB-141 preview side panel, Markdown, CSV, PDF
+
+The overlay file viewer is gone. A path a chat names opens in a panel to the right of the chat (`#preview-pane`), Claude-like: one preview per chat, its latest render.
+
+Build and run:
+
+```sh
+cd ts && npm run build
+unset TMUX TMUX_PANE
+node --loader ./test/typescript-loader.mjs --test test/dashboard_files.test.ts test/paths.test.ts
+npm test   # 194 pass, 0 fail
+```
+
+Needs Google Chrome (playwright-core `channel: "chrome"`, headless, its own browser). All files are synthetic, in a temp HOME.
+
+Daemon (`paths.ts`, `web.ts`):
+- New link kinds: `markdown` (.md, .markdown), `csv` (.csv, .tsv), `pdf`.
+- `GET /api/file?path=&stat=1` returns `{mtime, size}`, with the same auth and refusals as the file route.
+- `/api/file`: a PDF goes as `application/pdf` (max 20 MB); Markdown and CSV max 5 MB; other text max 2 MB.
+- `POST /api/preview` accepts a PDF too. A PDF key opens only that one file, and its CSP is `frame-ancestors 'self'` with no sandbox, because a PDF viewer does not run sandboxed. HTML keys stay sandboxed and open the page's folder.
+- Tool rows of tools that write files (Claude Write, Edit, MultiEdit, NotebookEdit; Codex `Edit files`, `apply_patch`) carry `links`, so the preview can follow them. For `apply_patch`, the paths come from the `*** Add/Update File:` lines. Read rows get no links.
+
+Dashboard:
+- A Preview button in the chat header shows when the chat has a preview. A dot means a new render came while the panel was hidden.
+- Follow: the newest previewable link (html, markdown, image, pdf, csv) in the chat's messages becomes its preview. When a chat opens, its preview is set silently, and the panel does not open. After that, a new render opens the panel, unless the user hid it; then the button gets the dot.
+- Live: while the panel is open, the file's mtime is checked every 2 s, and the panel draws it again when it changes.
+- Renderers: text with line numbers and a marked line; Markdown through `cfindMarkdown.markdown` (safe, no raw HTML); CSV and TSV as a table with a sticky header, 2,000 rows and then "N more rows"; PDF and HTML in an iframe with a preview key; image with zoom.
+- The panel is resizable (drag its left edge, kept in `localStorage` `cfind-preview-w`). Under 900 px wide it covers the chat.
+- Per-chat previews and open/hidden state survive the self-reload (in the `cfind-reload` payload).
+- Mac app: a click on a text file or a folder still goes to its own app (`open:`). Markdown, CSV, PDF, HTML and images go to the panel, which has Open and Show in Finder.
+
+| Case | Expected | Actual |
+|---|---|---|
+| S1 chat opened with an HTML link in history | button shows, panel stays hidden | pass |
+| S2 button click | panel opens; page CSS loads; frame origin `null` | pass |
+| S3 click on `src/a.ts:12` | text, line 12 marked | pass |
+| S4 follow: new reply names `notes.md` | panel shows it as Markdown; `<script>` stays text | pass |
+| S5 hidden, then a new render | panel stays hidden, button gets a dot; click opens it, dot goes | pass |
+| C1 CSV: quoted comma, quoted newline, `""` escape, 2,503 rows | correct cells; 1,999 rows shown; "503 more rows" | pass |
+| R1 file changes on disk | panel draws the new content within 8 s | pass |
+| P1 PDF render | iframe `/preview/<32hex>/report.pdf`, no sandbox, `application/pdf` | pass |
+| P2 PDF key used for another file in the same folder | 404 | pass |
+| S6 second chat with no preview, then back to the first | panel hidden, no button; first chat shows its own latest preview | pass |
+| A1 Mac app (fake bridge) | text file goes `open:`; Markdown in panel; Open sends `open:<md path>` | pass |
+| T1 Claude Write row / Read row in a transcript | Write row has a markdown link; Read row has none | pass |
+| T2 Codex `apply_patch` row | link to the patched file | pass |
+
+Not run: the real Mac app and WKWebView PDF view (the Mac app loads the dashboard from the daemon, so it needs no rebuild); a real chat writing a file while the panel is open.
+Before you change this area again, run `dashboard_files.test.ts` and `paths.test.ts`.
+
+## 2026-11-19: Copy file location
+
+- Preview panel header: a **Copy Path** button copies the shown file's full path. It works in the browser and in the Mac app.
+- Mac app: a right-click on a path link posts `menu:<path>`. `DashboardWebView.willOpenMenu` then removes WebKit's link and share items, which act on `#`, and puts Open, Copy Path and Show in Finder at the top. The path must start with `/` and be at most 2 s old. Open and Show in Finder use the same checks as `open:` and `reveal:`.
+- Browser: a right-click keeps the browser's own menu, and the page does not prevent it.
+- iPhone: the preview sheet title has a menu with Copy Path, for every kind of file.
+
+| Case | Expected | Actual |
+|---|---|---|
+| Copy Path button | clipboard holds the full path; button shows "Copied" | pass (Chrome test) |
+| Mac app (fake bridge) right-click on `src/a.ts:12` | `menu:<full path>` posted | pass |
+| Browser right-click | `defaultPrevented` false | pass |
+| Native menu shows Open / Copy Path / Show in Finder | items replace WebKit's link items | not run by the agent; built, signed, installed |
+| iOS and macOS builds, Release signed build | succeed | pass |
+
+## 2026-12-02: pi theme and Commit Mono
+
+- Third theme `pi` (`:root[data-theme="pi"]`, palette from `~/.config/rice/pi-rollout-plan.md`). The theme button cycles light, dark, pi, light and shows the NEXT theme's icon (moon, pi glyph, sun). The palette has "Light theme", "Dark theme", "pi theme". `theme-color` meta is `#142433` in pi. The Mac app still gets `theme:<name>`.
+- Every dark-only rule also matches pi through `:is([data-theme="dark"], [data-theme="pi"])`. Mac app glass: dark stays `#000`, pi uses `#142433`.
+- Font: `--mono` and the body use `"CommitMono Nerd Font Mono"` with the old mono fallbacks. All `ui-monospace` stacks now use `var(--mono)`. A machine without the font falls back to the system mono.
+- User bubble in pi is `#2f6f92`, not `--blue`: white on `#59a4c9` is 2.77:1, white on `#2f6f92` is 5.51:1.
+- Contrast in pi (WCAG): text 14.81 on bg, 14.10 on surface; secondary 6.09 / 5.80; muted 4.19 / 3.99 (under 4.5, kept from the pi palette; `prefers-contrast: more` lifts it).
+
+| Case | Expected | Actual |
+|---|---|---|
+| `dashboard_theme.test.ts`: cycle light, dark, pi, light | each click moves to the next | pass |
+| pi after reload | still pi (localStorage) | pass |
+| body in pi | bg `rgb(20,36,51)`, text `rgb(248,248,242)` | pass |
+| `.preview-pane` in pi (dark-only rule) | bg `rgb(20,36,51)` | pass |
+| body and `.bubble code` font | starts with CommitMono | pass |
+| palette "Light theme", "Dark theme", "pi theme" | theme switches | pass |
+
+Screenshots (light, dark, pi; overview and chat) were taken by hand against a seeded test server; no leftover black boxes in pi.
+Not run: the Mac app and iPhone with pi (the apps are handled separately).
+Before you change this area again, run `dashboard_theme.test.ts`.

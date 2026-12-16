@@ -29,6 +29,10 @@ jobs:
           cache: npm
           cache-dependency-path: ts/package-lock.json
 
+      # The tmux tests start zsh in their panes.
+      - name: Install zsh
+        run: sudo apt-get update && sudo apt-get install -y zsh
+
       - name: Install dependencies
         working-directory: ts
         run: npm ci
