@@ -301,6 +301,8 @@ function runRemoteAgent(
       }
     });
 
+    // ssh can end before it reads this; "close" reports why.
+    child.stdin.on("error", () => {});
     child.stdin.end(source);
   });
 }
